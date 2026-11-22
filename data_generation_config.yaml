@@ -1,7 +1,7 @@
 # python -m donkey_seg_datagen.collect --split train --config data_generation_config.yaml
 
 sim:
-  exe_path: "C:/Users/ayman/Projects/DonkeyCar Project/Builds/Segmentation/donkey_sim.exe"
+  exe_path: ../Builds/DonkeySimWin/donkey_sim.exe   # relative to this file; Builds/Segmentation is obsolete
   launch: auto            # auto: use a sim already listening on host:port, else start exe_path | always | never
   host: 127.0.0.1
   port: 9091
@@ -33,29 +33,38 @@ camera:
   fish_eye_x: 0
   fish_eye_y: 0
 
-# Existing scenes with a confirmed road label (SEGMENTATION.md status table).
-# Add warren / mini_monaco / mountain_track here once they pass tools/check_seg.py.
-existing_scenes: [generated_track, mini_monaco, mountain_track]
 generated_scene: generated_road   # gen_track only works in this scene
+# Labelled existing scenes (sdsandbox SEGMENTATION.md, all verified). EVALUATION ONLY, never trained on.
+eval_scenes: [mini_monaco, warren, circuit_launch, roboracingleague_1]
 
-# A circuit is one track: a gen_track seed or one existing scene.
-# p_generated: probability that a circuit is a generated track (otherwise an unused existing scene).
-# seed_range: [lo, hi) for gen_track seeds; train and test ranges must not overlap.
+# A circuit is one track: a gen_track seed (+ optional forced look) or one eval scene.
+#   kind: generated  seed_range [lo, hi) never overlaps another split's; plan_seed draws the seeds;
+#                    stratify: balance these gen_track overrides round-robin (surface, edge_color, centre_mode)
+#   kind: scenes     one circuit per scene, scenes from eval_scenes only
+# Many short circuits give far more look variety than a few long ones. Manual driving effort:
+#   train 40 x 300 = 12000 frames, test 10 x 100 = 1000, eval 4 x 250 = 1000.
 splits:
-  train:
-    circuits: 5
-    frames: 2000          # saved frames per circuit
+  train:                  # generated tracks only
+    kind: generated
+    circuits: 40          # 8 per surface family
+    frames: 300           # saved frames per circuit
     frame_step: 2         # save at most every 2nd telemetry frame
-    p_generated: 0.5
     seed_range: [100000, 500000]
-    plan_seed: 4          # milestone: draws one generated track + generated_track
-  test:
-    circuits: 10
+    plan_seed: 11
+    stratify: [surface]
+  test:                   # unseen generated tracks (in-distribution generalisation)
+    kind: generated
+    circuits: 10          # 2 per surface family
     frames: 100
     frame_step: 4
-    p_generated: 0.5
     seed_range: [900000, 1000000]
-    plan_seed: 2
+    plan_seed: 12
+    stratify: [surface]
+  eval:                   # the four existing scenes, never used for training
+    kind: scenes
+    scenes: [mini_monaco, warren, circuit_launch, roboracingleague_1]
+    frames: 250
+    frame_step: 4
 
 filters:
   min_speed: 0.3          # telemetry speed units; slower frames are near-duplicates
@@ -72,4 +81,4 @@ manual:
   overlay_alpha: 0.4
 
 output:
-  dir: generated_data     # relative to this file
+  dir: generated_data_v2  # relative to this file. generated_data/ = old build's data, kept as an archive

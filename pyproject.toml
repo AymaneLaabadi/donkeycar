@@ -13,10 +13,15 @@ dependencies = [
     "pyyaml",
     "gym-donkeycar>=1.3",
     "pygame-ce",
+    "matplotlib>=3.11.2",
 ]
 
 [project.optional-dependencies]
-torch = ["torch"]  # donkey_seg_datagen.dataset and donkey_seg_train
+torch = [          # donkey_seg_datagen.dataset and donkey_seg_train
+    "torch",
+    "torchvision",
+    "segmentation-models-pytorch>=0.5",   # model B: U-Net with an ImageNet-pretrained encoder
+]
 
 [project.scripts]
 dsg-collect = "donkey_seg_datagen.collect:main"
@@ -24,15 +29,31 @@ dsg-verify = "donkey_seg_datagen.verify:main"
 dsg-preview = "donkey_seg_datagen.preview:main"
 dsg-prepare = "donkey_seg_train.data.prepare:main"
 dsg-preview-aug = "donkey_seg_train.data.preview:main"
+dsg-calibrate = "donkey_seg_drive.calibrate:main"
+dsg-drive = "donkey_seg_drive.drive:main"
+dsg-tune = "donkey_seg_drive.tune:main"
+
+[dependency-groups]
+# Not needed by the package; for notebooks/ only:  uv sync --extra torch --group notebooks
+notebooks = ["matplotlib", "ipykernel"]
 
 [build-system]
 requires = ["uv_build>=0.8.0,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["donkey_seg_datagen", "donkey_seg_train"]
+module-name = ["donkey_seg_datagen", "donkey_seg_train", "donkey_seg_drive"]
 
 [tool.uv.sources]
 # gym-donkeycar 1.3.x is not on PyPI (PyPI stops at 1.0.13); take it from GitHub,
 # pinned to the same commit as the local ../gym-donkeycar clone (version.txt = 1.3.1).
 gym-donkeycar = { git = "https://github.com/tawnkramer/gym-donkeycar", rev = "a1f4ca6961e17a6929c1f2e883358a1edafb479d" }
+# PyPI's Windows torch wheels are CPU-only; take torch/torchvision from PyTorch's CUDA index instead,
+# otherwise every `uv sync` silently replaces the GPU build with the CPU one.
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true                    # used only for the packages pinned to it above

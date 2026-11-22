@@ -4,7 +4,8 @@
     python -m donkey_seg_train.data.prepare --force         # rebuild everything
     python -m donkey_seg_train.data.prepare --only textures
 
-    Step 1  cache         PNG -> uint8 .npy memmaps (train, test) + slim meta + mean/std
+    Step 1  cache         PNG -> uint8 .npy memmaps (every split with a plan.json: train, test, eval)
+                          + slim meta (incl. surface / scene) + mean/std
     Step 2  textures      procedural noise bank for the background augmentation
     Step 3  materialize   (only if materialize.copies > 0) K augmented copies of the train circuits
 """
@@ -15,6 +16,8 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+
+from donkey_seg_datagen.index import splits
 
 from .cache import build_split_cache, read_rows
 from .materialize import materialize_train
@@ -31,10 +34,11 @@ def prepare(cfg: dict, force: bool = False, only: str | None = None, log=print) 
     def run(step: str) -> bool:
         return only is None or only == step
 
-    # Step 1
-    paths["train"] = build_split_cache(root, "train", cache_dir, force and run("cache"), log=log)
-    if (root / "test" / "plan.json").exists():
-        paths["test"] = build_split_cache(root, "test", cache_dir, force and run("cache"), log=log)
+    # Step 1: every split with a plan.json (train first; eval = the existing scenes, evaluation only)
+    if not (root / "train" / "plan.json").exists():
+        raise FileNotFoundError(f"no train/plan.json under {root}; collect data first")
+    for split in ["train"] + [s for s in splits(root) if s != "train"]:
+        paths[split] = build_split_cache(root, split, cache_dir, force and run("cache"), log=log)
 
     # Step 2
     t = cfg["textures"]
@@ -44,12 +48,13 @@ def prepare(cfg: dict, force: bool = False, only: str | None = None, log=print) 
     # Step 3
     m = cfg["materialize"]
     if int(m["copies"]) > 0:
-        from .dataset import split_by_circuit
-        train_idx, _ = split_by_circuit(read_rows(paths["train"]), d["val_circuits"])
+        from .dataset import resolve_val_circuits, split_by_circuit
+        val = resolve_val_circuits(cfg)
+        train_idx, _ = split_by_circuit(read_rows(paths["train"]), val)
         paths["materialized"] = materialize_train(
             paths["train"], np.asarray(train_idx), cache_dir / f"train_aug{int(m['copies'])}",
             cfg["augment"], paths["textures"] / "textures.npy", int(m["copies"]), int(m["seed"]),
-            d["val_circuits"], force and run("materialize"), log=log)
+            val, force and run("materialize"), log=log)
     return paths
 
 

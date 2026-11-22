@@ -17,9 +17,11 @@ from .data.augment import AugmentConfig
 
 DEFAULTS: dict = {
     "data": {
-        "root": "generated_data",          # output dir of donkey_seg_datagen
+        "root": "generated_data_v2",       # output dir of donkey_seg_datagen
         "cache_dir": "cache",              # every prepared artefact lives here (safe to delete)
-        "val_circuits": ["gen_s388044"],   # held out of train BY CIRCUIT (no near-duplicate leakage)
+        # Held out of train BY CIRCUIT (no near-duplicate leakage): a list of circuit ids, or
+        # "auto_per_surface" = the first train circuit of each surface family in plan.json order.
+        "val_circuits": "auto_per_surface",
         "batch_size": 32,
         "num_workers": 4,
         "pin_memory": True,
@@ -31,7 +33,9 @@ DEFAULTS: dict = {
         "lr": 1e-3,                        # peak LR, reached at the end of warmup
         "weight_decay": 1e-4,              # AdamW (decoupled)
         "warmup_epochs": 1,                # linear warmup, then cosine decay to 0
+        "model": "small_unet",             # or "unet_resnet34" (ImageNet encoder, segmentation_models_pytorch)
         "model_base": 16,                  # SmallUNet width
+        "encoder_lr_scale": 0.1,           # pretrained encoder LR = lr * this (ignored by small_unet)
         "out_dir": "runs",
     },
     "textures": {                          # Step 2: bank of background noise textures

@@ -30,7 +30,8 @@ from PIL import Image
 
 from donkey_seg_datagen.index import load_index
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2   # 2: track look fields (surface, ..., scene) in the slim meta
+TRACK_KEYS = ("surface", "surface_variant", "edge_color", "centre_mode", "ground")
 
 
 # --------------------------------------------------------------------------- shared helpers
@@ -100,7 +101,7 @@ def source_fingerprint(root: Path, split: str) -> str:
 
 def _slim(i: int, r: dict) -> dict:
     """Fields training may want later (steering for a control head, cte for analysis, ...)."""
-    tel, ctl = r.get("telemetry") or {}, r.get("control") or {}
+    tel, ctl, trk = r.get("telemetry") or {}, r.get("control") or {}, r.get("track") or {}
     nan = float("nan")
     return {
         "idx": i,
@@ -112,7 +113,11 @@ def _slim(i: int, r: dict) -> dict:
         "speed": float(tel.get("speed", nan)),
         "cte": float(tel.get("cte", nan)) if tel.get("cte") is not None else nan,
         "road_frac": float(r.get("road_frac", nan)),
-        "seen_in_train": bool(r.get("seen_in_train", False)),
+        "seen_in_train": bool(r.get("seen_in_train", False)),   # always false since generated_data_v2
+        # Look of the track ("" when unknown: eval scenes, old data). Strings, never None, so the
+        # default DataLoader collate works on meta dicts.
+        **{k: str(trk.get(k) or "") for k in TRACK_KEYS},
+        "scene": str(r.get("scene") or trk.get("scene") or ""),
     }
 
 

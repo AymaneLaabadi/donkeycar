@@ -13,9 +13,16 @@ wheels/
 out/
 out_*/
 generated_data/
+generated_data_v2/
 *.log
 .claude/
 
 # Training artefacts (rebuilt by `python -m donkey_seg_train.data.prepare`)
 cache/
+cache_v2/
 runs/
+
+# donkey_seg_drive run logs (drive_calib.json is kept: it is the measured calibration of the sim build)
+drive_results.jsonl
+tune_results.jsonl
+tune_logs/

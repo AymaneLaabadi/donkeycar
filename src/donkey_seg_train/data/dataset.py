@@ -13,7 +13,9 @@ Splits:
   val    the held-out train circuits, never augmented. The split is BY CIRCUIT, because consecutive
          frames of one track are near-duplicates: a random frame split would put the "same" image on
          both sides and the validation score would mostly measure memorisation.
-  test   the test split (other seeds; partly unseen tracks), never augmented
+         val_circuits: auto_per_surface = the first train circuit of each surface family (plan order).
+  test   unseen generated tracks (other seed range), never augmented
+  eval   the existing scenes (mini_monaco, warren, circuit_launch, roboracingleague_1), never trained on
 """
 
 from __future__ import annotations
@@ -23,6 +25,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+
+from donkey_seg_datagen.index import load_plan
+from donkey_seg_datagen.tracks import SURFACES
 
 from .augment import SegAugment, to_tensors
 from .cache import read_json, read_rows
@@ -63,7 +68,7 @@ class CachedSegDataset(Dataset):
         j = int(self.indices[i])
         img_u8, mask_u8 = self._images[j], self._masks[j]
         if self.transform is not None:
-            img, mask, params = self.transform(img_u8, mask_u8)
+            img, mask, params = self.transform(img_u8, mask_u8, self.rows[j].get("surface"))
         else:
             (img, mask), params = to_tensors(img_u8, mask_u8), {}
         if not self.return_meta:
@@ -74,6 +79,36 @@ class CachedSegDataset(Dataset):
             meta["hflip"] = True
         meta.setdefault("hflip", False)
         return img, mask, meta
+
+
+AUTO_VAL = "auto_per_surface"
+
+
+def resolve_val_circuits(cfg: dict) -> list[str]:
+    """data.val_circuits as a list. "auto_per_surface": the first circuit of each surface family in
+    train/plan.json order (5 circuits for a stratified plan). A family with a single train circuit is
+    not held out, since that would remove the family from training."""
+    v = cfg["data"]["val_circuits"]
+    if v != AUTO_VAL:
+        if isinstance(v, str):
+            raise ValueError(f"data.val_circuits must be a list of circuit ids or '{AUTO_VAL}', got {v!r}")
+        return list(v)
+    root = Path(cfg["data"]["root"])
+    plan = load_plan(root, "train")
+    if plan is None:
+        raise FileNotFoundError(f"val_circuits: {AUTO_VAL} needs {root / 'train' / 'plan.json'}")
+    fam: dict[str, list[str]] = {}
+    for c in plan["circuits"]:
+        surface = (c.get("overrides") or {}).get("surface")
+        if surface is None:                       # unstratified plan: the surface came from the seed
+            info = read_json(root / "train" / c["id"] / "track_info.json")
+            surface = info and info.get("surface")
+        if surface:
+            fam.setdefault(surface, []).append(c["id"])
+    out = [fam[s][0] for s in SURFACES if len(fam.get(s, [])) >= 2]
+    if not out:
+        raise ValueError(f"val_circuits: {AUTO_VAL} found no surface family with >= 2 train circuits in {root}")
+    return out
 
 
 def split_by_circuit(rows: list[dict], val_circuits) -> tuple[np.ndarray, np.ndarray]:
@@ -96,15 +131,16 @@ def build_datasets(cfg: dict, return_meta: bool = False) -> dict[str, Dataset]:
 
     paths = prepare(cfg)
     rows = read_rows(paths["train"])
-    train_idx, val_idx = split_by_circuit(rows, cfg["data"]["val_circuits"])
+    train_idx, val_idx = split_by_circuit(rows, resolve_val_circuits(cfg))
     if paths.get("materialized"):
         train = CachedSegDataset(paths["materialized"], return_meta=return_meta)
     else:
         aug = SegAugment(cfg["augment"], paths["textures"] / "textures.npy")
         train = CachedSegDataset(paths["train"], train_idx, aug, return_meta)
     out = {"train": train, "val": CachedSegDataset(paths["train"], val_idx, None, return_meta)}
-    if paths.get("test"):
-        out["test"] = CachedSegDataset(paths["test"], None, None, return_meta)
+    for split in ("test", "eval"):                # every other prepared split, never augmented
+        if paths.get(split):
+            out[split] = CachedSegDataset(paths[split], None, None, return_meta)
     return out
 
 

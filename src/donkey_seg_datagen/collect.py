@@ -28,12 +28,17 @@ from .io_utils import atomic_write_bytes, atomic_write_json, read_meta, write_me
 from .masks import EXT, MAGIC, decode_seg, overlay
 from .plan import load_or_create_plan
 from .simlink import SimDisconnected, SimLink, SimSetupError
+from .tracks import look, short_variant
 
 log = logging.getLogger("dsg")
 
 GUIDANCE = ["Drive normally, sometimes closer to the edges,",
             "take some curves wide and some tight.",
             "SPACE: start / pause recording"]
+EVAL_GUIDANCE = ["Evaluation scene: drive the whole",
+                 "lap once, normal racing line.",
+                 "SPACE: start / pause recording"]
+TAPE_SCENES = {"circuit_launch", "roboracingleague_1"}     # track painted / taped on a floor
 DROP_KEYS = {"image", "image_seg", "imageb", "msg_type"}
 
 
@@ -169,6 +174,7 @@ class Collector:
         self.screen = Screen(pg, int(self.cam["img_w"]), int(self.cam["img_h"]), int(cfg["manual"]["window_scale"]))
         self.controls = Controls(pg, cfg["manual"])
         self.show_mask = False
+        self.track: dict = {}
         self.quit = False
         self.run_record = {"start": time.strftime("%Y-%m-%d %H:%M:%S"), "end": None, "saved": 0}
 
@@ -196,7 +202,8 @@ class Collector:
         circuits = {}
         for c in self.plan["circuits"]:
             n, st = self.status(c)
-            circuits[c["id"]] = {"index": c["index"], "type": c["type"], "frames": n, "target": c["frames"], "status": st}
+            circuits[c["id"]] = {"index": c["index"], "type": c["type"], "overrides": c.get("overrides", {}),
+                                 "frames": n, "target": c["frames"], "status": st}
         man.update({"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "config_path": self.cfg["_config_path"],
                     "config": {k: v for k, v in self.cfg.items() if not k.startswith("_")},
                     "sim_exe": self.cfg["sim"].get("exe_path"), "git": git,
@@ -244,17 +251,22 @@ class Collector:
         self.pg.event.pump()
         self.link.ensure_scene(c["scene"])
         self.link.configure(self.cfg["car"], self.cam)
+        self.track = {"scene": c["scene"]}
         if c["type"] == "generated":
-            info = self.link.gen_track(c["seed"])
+            info = self.link.gen_track(c["seed"], c.get("overrides"))
             log.info("track_info: %s", json.dumps(info))
             p = d / "track_info.json"
             if p.exists():
                 old = json.loads(p.read_text(encoding="utf-8"))
                 if old.get("hash") != info.get("hash"):
-                    raise SystemExit(f"gen_track seed {c['seed']} built a different track than the saved "
-                                     f"{p} (hash {old.get('hash')} -> {info.get('hash')}); sim changed? "
-                                     f"Move {d} away to re-record this circuit.")
+                    raise SystemExit(
+                        f"gen_track seed {c['seed']} {c.get('overrides') or ''} built a different track than the "
+                        f"saved {p} (hash {old.get('hash')} -> {info.get('hash')}). The sim build changed: data "
+                        f"collected with the old build (generated_data/) cannot be resumed with the new one; "
+                        f"output.dir must be a fresh folder (e.g. generated_data_v2). To re-record only this "
+                        f"circuit, move {d} away.")
             atomic_write_json(p, info)
+            self.track = look(info)
         return self.check_stream()
 
     def check_stream(self) -> dict:
@@ -352,6 +364,7 @@ class Collector:
                     tel = {kk: v for kk, v in msg.items() if kk not in DROP_KEYS}
                     row = {"split": self.split, "circuit_id": c["id"], "circuit_index": c["index"],
                            "circuit_type": c["type"], "seed": c["seed"], "scene": c["scene"],
+                           "track": self.track,
                            "telemetry_seq": seq, "sim_time": msg.get("time"), "wall_time": now,
                            "telemetry": tel, "control": dict(zip(("steering", "throttle", "brake"), ctrl)),
                            "road_frac": round(float(mask.mean()), 6)}
@@ -372,11 +385,17 @@ class Collector:
             if confirm_skip:
                 banner = [f"Skip circuit {c['id']}?", "Y = skip, any other key = cancel"]
             elif not recording and (w.n == 0 or now - t_start < 6):
-                banner = [f"circuit {k}/{total}: {c['id']}"] + GUIDANCE
+                banner = [f"circuit {k}/{total}: {c['id']}"] + self.guidance(c)
             if note and now > note_until:
                 note = ""
             lines = self.panel(c, k, total, w, msg, state) + ([("", (0, 0, 0)), (note, (255, 200, 80))] if note else [])
             self.screen.draw(overlay(rgb, mask, float(m["overlay_alpha"])) if self.show_mask else rgb, lines, banner)
+
+    def guidance(self, c: dict) -> list[str]:
+        if self.plan.get("kind") != "scenes":
+            return GUIDANCE
+        tape = ["The track is defined by the tape lines."] if c["scene"] in TAPE_SCENES else []
+        return EVAL_GUIDANCE[:2] + tape + EVAL_GUIDANCE[2:]
 
     def drive(self, dt: float, mask: np.ndarray) -> tuple[float, float, float]:
         return self.controls.update(dt)
@@ -384,9 +403,16 @@ class Collector:
     def panel(self, c, k, total, w, msg, state) -> list[tuple[str, tuple]]:
         col = {"REC": (255, 80, 80), "PAUSED": (200, 200, 200), "DISCARD": (255, 200, 80), "DONE": (120, 230, 120)}
         name = f"seed {c['seed']}" if c["type"] == "generated" else c["scene"]
+        t = self.track
+        look_lines = [] if c["type"] != "generated" else [
+            (f"surface   {short_variant(t.get('surface'), t.get('surface_variant'))}", (230, 230, 230)),
+            (f"edge      {t.get('edge_color')}", (230, 230, 230)),
+            (f"centre    {t.get('centre_mode')}" + ("" if t.get("centre_mode") in (None, "none")
+                                                    else f" {t.get('centre_color')}"), (230, 230, 230))]
         return [(f"split     {self.split}", (230, 230, 230)),
                 (f"circuit   {k}/{total}", (230, 230, 230)),
                 (f"          {c['type']}: {name}", (230, 230, 230)),
+                *look_lines,
                 (f"saved     {w.n}/{c['frames']}", (230, 230, 230)),
                 (f"step      every {c['frame_step']} frames", (160, 160, 160)),
                 (f"speed     {float(msg.get('speed', 0)):.2f}", (230, 230, 230)),

@@ -39,3 +39,46 @@ class SmallUNet(nn.Module):
         b = self.bottleneck(F.max_pool2d(s4, 2))
         y = self.up1(self.up2(self.up3(self.up4(b, s4), s3), s2), s1)
         return self.head(y)[..., :h, :]          # logits B×1×120×160 (padding cropped)
+
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class PretrainedUNet(nn.Module):
+    """U-Net whose encoder was pretrained on ImageNet (segmentation_models_pytorch).
+
+    Same contract as SmallUNet: RGB in [0, 1] B×3×120×160 in, logits B×1×120×160 out.
+    """
+
+    def __init__(self, encoder="resnet34", pretrained=True):
+        super().__init__()
+        import segmentation_models_pytorch as smp     # only needed for this model
+        self.net = smp.Unet(encoder_name=encoder, encoder_weights="imagenet" if pretrained else None,
+                            in_channels=3, classes=1)
+        # The pretrained filters expect ImageNet-normalised input; buffers move with .to(device) and are saved.
+        self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
+
+    @property
+    def encoder(self):                           # used by train.py to give it its own (lower) LR
+        return self.net.encoder
+
+    def forward(self, x):
+        h = x.shape[-2]
+        x = (x - self.mean) / self.std
+        x = F.pad(x, (0, 0, 0, (-h) % 32), mode="replicate")      # ResNet downsamples 32× → 120 padded to 128
+        return self.net(x)[..., :h, :]
+
+
+def build_model(train_cfg, pretrained=True):
+    """train.model: "small_unet" or "unet_<encoder>", e.g. "unet_resnet34".
+
+    pretrained=False skips the ImageNet download when the weights come from a checkpoint anyway.
+    """
+    name = train_cfg.get("model", "small_unet")    # runs saved before this option existed were small_unet
+    if name == "small_unet":
+        return SmallUNet(base=train_cfg["model_base"])
+    if name.startswith("unet_"):
+        return PretrainedUNet(encoder=name.removeprefix("unet_"), pretrained=pretrained)
+    raise ValueError(f"unknown train.model '{name}' (use small_unet or unet_<encoder>, e.g. unet_resnet34)")

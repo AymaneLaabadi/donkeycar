@@ -5,9 +5,9 @@
 donkey_seg_train.data.prepare` runs without a double-import warning)."""
 
 from .augment import IGNORE_INDEX, AugmentConfig, SegAugment
-from .dataset import CachedSegDataset, build_dataloaders, build_datasets, split_by_circuit
+from .dataset import CachedSegDataset, build_dataloaders, build_datasets, resolve_val_circuits, split_by_circuit
 
 __all__ = [
     "IGNORE_INDEX", "AugmentConfig", "SegAugment", "CachedSegDataset", "build_dataloaders",
-    "build_datasets", "split_by_circuit",
+    "build_datasets", "resolve_val_circuits", "split_by_circuit",
 ]

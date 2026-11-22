@@ -24,6 +24,11 @@ not road" becomes a free cue. That cue never exists at test time, so it would no
 but it wastes capacity and can make the model over-trust "clean = road". Mitigations used: it is
 applied to only ~30% of samples, the mask edge is feathered (no pixel-exact hint of the boundary),
 and mild sensor noise is also added to the whole image in other samples.
+
+Carpet tracks (background_skip_surfaces, default [carpet]): road and floor are the SAME carpet and only
+the tape lines separate them. Texturing the background there would hand the model "textured = not
+road" on exactly the look where the task is hard, so background noise is never applied to those
+samples. The random draw still happens, so every other augmentation of the sample is unchanged.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ class AugmentConfig:
     background_p: float = 0.3
     background_alpha: tuple = (0.3, 1.0)     # texture opacity on background pixels
     background_feather: int = 5              # px, odd; softens the mask edge of the blend
+    background_skip_surfaces: tuple = ("carpet",)   # track surfaces that never get background noise
     sensor_noise_p: float = 0.2
     sensor_noise_std: tuple = (0.005, 0.03)
     cutout_p: float = 0.5
@@ -276,20 +282,21 @@ def to_tensors(img_u8: np.ndarray, mask_u8: np.ndarray):
 
 
 class SegAugment:
-    """callable(img_u8 HxWx3, mask_u8 HxW) -> (img float 3xHxW [0,1], mask int64 HxW, params dict).
+    """callable(img_u8 HxWx3, mask_u8 HxW, surface=None) -> (img float 3xHxW [0,1], mask int64 HxW, params).
 
-    `params` records what was done (e.g. hflip) so the dataset can keep side labels consistent:
-    a flipped frame has steering -> -steering.
+    `surface` is the sample's track surface (meta 'surface'; "" / None if unknown); surfaces in
+    background_skip_surfaces never get background noise. `params` records what was done (hflip,
+    background) so the dataset can keep side labels consistent: a flipped frame has steering -> -steering.
     """
 
     def __init__(self, cfg: AugmentConfig | dict | None = None, textures: str | Path | None = None):
         self.cfg = cfg if isinstance(cfg, AugmentConfig) else AugmentConfig.from_dict(cfg)
         self.bank = TextureBank(textures)
 
-    def __call__(self, img_u8: np.ndarray, mask_u8: np.ndarray):
+    def __call__(self, img_u8: np.ndarray, mask_u8: np.ndarray, surface: str | None = None):
         img, mask = to_tensors(img_u8, mask_u8)
         c = self.cfg
-        params = {"hflip": False}
+        params = {"hflip": False, "background": False}
         if not c.enabled:
             return img, mask, params
         _, h, w = img.shape
@@ -303,8 +310,9 @@ class SegAugment:
                                _u(-c.rotate_deg, c.rotate_deg), _u(*c.scale))
 
         # 2-7. appearance -------------------------------------------------------------------
-        if self.bank and _rand() < c.background_p:
+        if self.bank and _rand() < c.background_p and surface not in c.background_skip_surfaces:
             img = background_noise(img, mask, self.bank, c)
+            params["background"] = True
         if _rand() < c.shadow_p:
             img = random_shadow(img, c)
         if _rand() < c.color_p:

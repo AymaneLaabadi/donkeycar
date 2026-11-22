@@ -2,6 +2,7 @@
 
     python -m donkey_seg_train.data.preview -n 8 --views 5
     python -m donkey_seg_train.data.preview --bench 2000     # also time the pipeline (samples/s)
+    python -m donkey_seg_train.data.preview --surface carpet # carpet frames only (never background noise)
 
 Writes cache/preview_augment.png: one row per frame; the first column is the original, the other
 columns are augmented views with the mask outlined (green = road, red = ignore).
@@ -18,7 +19,7 @@ import torch
 from PIL import Image
 
 from .augment import IGNORE_INDEX, SegAugment, to_tensors
-from .dataset import split_by_circuit
+from .dataset import resolve_val_circuits, split_by_circuit
 from .prepare import prepare
 from .cache import read_rows
 
@@ -42,6 +43,8 @@ def main(argv=None) -> None:
     ap.add_argument("--views", type=int, default=5, help="augmented views per frame")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--bench", type=int, default=0, help="time this many augmentations")
+    ap.add_argument("--surface", help="only train frames of this track surface, e.g. carpet")
+    ap.add_argument("--out", help="default: <cache_dir>/preview_augment.png")
     a = ap.parse_args(argv)
 
     cfg = load_config(a.config)
@@ -50,25 +53,34 @@ def main(argv=None) -> None:
     aug = SegAugment(cfg["augment"], paths["textures"] / "textures.npy")
     images = np.load(paths["train"] / "images.npy", mmap_mode="r")
     masks = np.load(paths["train"] / "masks.npy", mmap_mode="r")
-    train_idx, _ = split_by_circuit(read_rows(paths["train"]), cfg["data"]["val_circuits"])
+    meta = read_rows(paths["train"])
+    train_idx, _ = split_by_circuit(meta, resolve_val_circuits(cfg))
+    if a.surface:
+        train_idx = np.array([j for j in train_idx if meta[j].get("surface") == a.surface], dtype=np.int64)
+        if not len(train_idx):
+            raise SystemExit(f"no train frames with surface {a.surface!r}")
     pick = train_idx[torch.randperm(len(train_idx))[:a.n].numpy()]
 
-    rows = []
+    rows, n_bg = [], 0
     for j in pick:
         tiles = [overlay(*to_tensors(images[j], masks[j]))]
-        tiles += [overlay(*aug(images[j], masks[j])[:2]) for _ in range(a.views)]
+        for _ in range(a.views):
+            img, m, params = aug(images[j], masks[j], meta[j].get("surface"))
+            n_bg += params["background"]
+            tiles.append(overlay(img, m))
         rows.append(np.concatenate([np.pad(t, ((2, 2), (2, 2), (0, 0)), constant_values=255) for t in tiles], 1))
-    out = Path(cfg["data"]["cache_dir"]) / "preview_augment.png"
+    out = Path(a.out) if a.out else Path(cfg["data"]["cache_dir"]) / "preview_augment.png"
     Image.fromarray(np.concatenate(rows, 0)).resize(
         (rows[0].shape[1] * 2, len(rows) * rows[0].shape[0] * 2), Image.NEAREST).save(out)
-    print(f"wrote {out}")
+    print(f"wrote {out}: {len(pick)} frames x {a.views} views, surfaces {sorted({meta[j].get('surface') for j in pick})}; "
+          f"background noise applied in {n_bg} views")
 
     if a.bench:
         torch.set_num_threads(1)   # like inside a DataLoader worker
         t0 = time.perf_counter()
         for k in range(a.bench):
             j = train_idx[k % len(train_idx)]
-            aug(images[j], masks[j])
+            aug(images[j], masks[j], meta[j].get("surface"))
         dt = time.perf_counter() - t0
         print(f"augment: {a.bench / dt:.0f} samples/s per worker ({1e3 * dt / a.bench:.2f} ms/sample)")
 

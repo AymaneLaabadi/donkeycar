@@ -17,6 +17,8 @@ import time
 from gym_donkeycar.core.message import IMesgHandler
 from gym_donkeycar.core.sim_client import SimClient
 
+from .tracks import NEW_TRACK_KEYS, OVERRIDE_KEYS, override_mismatches
+
 log = logging.getLogger("dsg.sim")
 
 CAM_INT = ("img_w", "img_h", "img_d")
@@ -80,6 +82,7 @@ class SimLink:
         self.h = Handler()
         self.last_seq = 0
         self.scene: str | None = None
+        self._track_checked = False          # new-build track_info keys checked once per run
 
     # ------------------------------------------------------------ process / connection
     def _port_open(self) -> bool:
@@ -173,15 +176,30 @@ class SimLink:
         self.send({"msg_type": "seg_config", "enabled": "1"})
         time.sleep(0.2)
 
-    def gen_track(self, seed: int, timeout: float = 30.0) -> dict:
-        """gen_track in generated_road; returns the track_info reply (raises if not ok)."""
+    def gen_track(self, seed: int, overrides: dict | None = None, timeout: float = 30.0) -> dict:
+        """gen_track in generated_road with optional look overrides (surface, edge_color, ...);
+        returns the track_info reply. Raises if not ok, if the sim is an old build, or if a forced
+        override is not reflected in track_info."""
+        overrides = dict(overrides or {})
+        bad = set(overrides) - set(OVERRIDE_KEYS)
+        if bad:
+            raise SimSetupError(f"unknown gen_track overrides {sorted(bad)}; allowed: {list(OVERRIDE_KEYS)}")
         n0 = self.h.counts["track_info"]
-        self.send({"msg_type": "gen_track", "seed": int(seed)})
+        self.send({"msg_type": "gen_track", "seed": int(seed), **overrides})
         if not self._wait(lambda: self.h.counts["track_info"] > n0, timeout, "track_info"):
             raise SimSetupError(f"no track_info within {timeout:.0f}s after gen_track seed {seed}")
         info = dict(self.h.track_info)
         if not info.get("ok", True) or "error" in info:
-            raise SimSetupError(f"gen_track seed {seed} failed: {info}")
+            raise SimSetupError(f"gen_track seed {seed} {overrides or ''} failed: {info.get('error', info)}")
+        if not self._track_checked:
+            missing = [k for k in NEW_TRACK_KEYS if k not in info]
+            if missing:
+                raise SimSetupError(f"old simulator build: track_info has no {missing} (keys: {sorted(info)}). "
+                                    "Point sim.exe_path to Builds/DonkeySimWin/donkey_sim.exe")
+            self._track_checked = True
+        wrong = override_mismatches(info, overrides)
+        if wrong:
+            raise SimSetupError(f"gen_track seed {seed}: overrides not applied: {'; '.join(wrong)}")
         return info
 
     # ------------------------------------------------------------ receiving

@@ -1,8 +1,15 @@
-"""Circuit plan of a split: drawn once from plan_seed, saved as out/<split>/plan.json.
+"""Circuit plan of a split: drawn once, saved as <output.dir>/<split>/plan.json, reused afterwards.
 
-For each circuit a coin with p = p_generated decides:
-  generated -> new gen_track seed from the split's seed_range (never reused)
-  existing  -> a random confirmed scene not yet used in this split (none left -> generated)
+kind: generated  `circuits` unique gen_track seeds from seed_range, drawn with random.Random(plan_seed).
+                 With `stratify: [surface]` the surfaces are assigned round-robin over a list of the 5
+                 families shuffled by the same RNG, so each family gets circuits/5 (+-1) circuits; the
+                 forced value is stored as overrides {"surface": ...}. Everything else (variant, colours,
+                 centre line, layout, width) still comes from the seed. Several keys = independent
+                 round-robins. Without stratify, overrides is {}.
+kind: scenes     one circuit per listed scene (config order); evaluation only, never trained on.
+
+seen_in_train is false for every circuit: no existing scene is ever used in train any more (the field
+is kept for donkey_seg_train, which reads it).
 """
 
 from __future__ import annotations
@@ -12,50 +19,55 @@ import random
 from pathlib import Path
 
 from .io_utils import atomic_write_json
+from .tracks import STRATIFY_VALUES
 
 
 def draw_plan(cfg: dict, split: str) -> dict:
     s = cfg["splits"][split]
+    common = {"frames": int(s["frames"]), "frame_step": int(s["frame_step"]), "seen_in_train": False}
+    if s["kind"] == "scenes":
+        circuits = [{"index": k, "type": "existing", "id": sc, "seed": None, "scene": sc, "overrides": {}, **common}
+                    for k, sc in enumerate(s["scenes"])]
+        return {"split": split, "kind": "scenes", "scenes": list(s["scenes"]),
+                "eval_scenes": list(cfg["eval_scenes"]), "circuits": circuits}
+
     rng = random.Random(int(s["plan_seed"]))
     lo, hi = (int(v) for v in s["seed_range"])
-    unused = list(cfg["existing_scenes"])
-    seeds: set[int] = set()
+    n = int(s["circuits"])
+    seeds: list[int] = []
+    used: set[int] = set()
+    while len(seeds) < n:
+        seed = rng.randrange(lo, hi)
+        if seed not in used:
+            used.add(seed)
+            seeds.append(seed)
+    stratify = list(s.get("stratify") or [])
+    cycles = {}
+    for key in stratify:                       # independent round-robins, each over its own shuffled list
+        values = list(STRATIFY_VALUES[key])
+        rng.shuffle(values)
+        cycles[key] = values
     circuits = []
-    for k in range(int(s["circuits"])):
-        if rng.random() < float(s["p_generated"]) or not unused:
-            seed = rng.randrange(lo, hi)
-            while seed in seeds:
-                seed = rng.randrange(lo, hi)
-            seeds.add(seed)
-            c = {"type": "generated", "id": f"gen_s{seed}", "seed": seed, "scene": cfg["generated_scene"]}
-        else:
-            scene = unused.pop(rng.randrange(len(unused)))
-            c = {"type": "existing", "id": scene, "seed": None, "scene": scene}
-        circuits.append({"index": k, **c, "frames": int(s["frames"]), "frame_step": int(s["frame_step"])})
-    return {"split": split, "plan_seed": int(s["plan_seed"]), "p_generated": float(s["p_generated"]),
-            "seed_range": [lo, hi], "existing_scenes": list(cfg["existing_scenes"]), "circuits": circuits}
-
-
-def train_scenes(cfg: dict) -> set[str]:
-    """Existing scenes used in train (from out/train/plan.json, else the deterministic draw)."""
-    p = Path(cfg["output"]["dir"]) / "train" / "plan.json"
-    plan = json.loads(p.read_text(encoding="utf-8")) if p.exists() else draw_plan(cfg, "train")
-    return {c["scene"] for c in plan["circuits"] if c["type"] == "existing"}
+    for k, seed in enumerate(seeds):
+        overrides = {key: vals[k % len(vals)] for key, vals in cycles.items()}
+        circuits.append({"index": k, "type": "generated", "id": f"gen_s{seed}", "seed": seed,
+                         "scene": cfg["generated_scene"], "overrides": overrides, **common})
+    return {"split": split, "kind": "generated", "plan_seed": int(s["plan_seed"]), "seed_range": [lo, hi],
+            "stratify": stratify, "eval_scenes": list(cfg["eval_scenes"]), "circuits": circuits}
 
 
 def load_or_create_plan(cfg: dict, split: str) -> dict:
     p = Path(cfg["output"]["dir"]) / split / "plan.json"
     if p.exists():
         plan = json.loads(p.read_text(encoding="utf-8"))
-        saved = [{k: v for k, v in c.items() if k != "seen_in_train"} for c in plan["circuits"]]
-        if saved != draw_plan(cfg, split)["circuits"]:
+        if "kind" not in plan:
+            raise SystemExit(f"{p} was written by the old data layout (old simulator build, mixed train "
+                             "splits). Its tracks cannot be rebuilt by the new build: set output.dir to a fresh "
+                             "folder (e.g. generated_data_v2) and keep the old one as an archive.")
+        if plan["circuits"] != draw_plan(cfg, split)["circuits"]:
             print(f"note: {p} differs from what data_generation_config.yaml would draw now; using the saved plan "
                   "(delete it to redraw)")
         return plan
     plan = draw_plan(cfg, split)
-    if split != "train":
-        seen = train_scenes(cfg)
-        for c in plan["circuits"]:
-            c["seen_in_train"] = c["type"] == "existing" and c["scene"] in seen
     atomic_write_json(p, plan)
     return plan

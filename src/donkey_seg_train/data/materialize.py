@@ -69,7 +69,7 @@ def materialize_train(train_dir: Path, train_idx: np.ndarray, out_dir: Path, aug
     k = 0
     for copy in range(copies):
         for j in train_idx:
-            img, m, params = aug(images_src[j], masks_src[j])
+            img, m, params = aug(images_src[j], masks_src[j], rows[j].get("surface"))
             images[k] = (img * 255 + 0.5).clamp(0, 255).byte().permute(1, 2, 0).numpy()
             masks[k] = m.to(torch.uint8).numpy()
             r = dict(rows[j], idx=k, src_idx=int(j), copy=copy, hflip=params["hflip"])
