@@ -196,6 +196,12 @@ python -m donkey_seg_train.data.preview --surface carpet   # carpet frames only
 Settings live in `train.yaml` (overrides only; defaults are in `src/donkey_seg_train/config.py` and
 `AugmentConfig` in `data/augment.py`; an unknown key is an error).
 
+**Extra training data** (`data.extra_train` in `train.yaml`): teacher recordings in the teacher layout, e.g.
+`{root: teacher_data, split: train, every: 4}` (driving, every 4th frame) and `{root: teacher_data, split: wander,
+every: 1}` (wander mode). Cached as `cache_v2/extra_<root>_<split>_e<every>/`, augmented like the train circuits;
+frames of the val circuits are always dropped, and val / test / eval stay the manual data. A `plan.json` without
+manual frames (the `wander` plan) is skipped by the cache step.
+
 **Splits.** `train` = train circuits minus `data.val_circuits`, augmented online every epoch.
 `val` = the held-out circuits, never augmented. `val_circuits: auto_per_surface` (default) holds out the
 first train circuit of each surface family in `plan.json` order (5 circuits; a family with a single circuit
@@ -239,64 +245,87 @@ if __name__ == "__main__":            # required on Windows when num_workers > 0
         ...                              # use ignore_index=255 in the loss
 ```
 
-## 4. Drive from the mask (`donkey_seg_drive`)
+## 4. Learned driver (`donkey_seg_drive`, branch `learned-driver`, work in progress)
 
-The car is driven from the road mask of its own camera only (plus speed and yaw, i.e. wheel odometry and IMU).
-The design follows the local-perception MPC driver of Howe et al. 2022 (`docs/2206.15012v2.pdf`, Sec. 3.1.1-3.2),
-with pure pursuit instead of MPC:
-
-```
-mask (sim image_seg, or the model) -> cleanup -> bird's-eye view -> drivable corridor (smoothed centreline + edges)
-   -> minimum-curvature path inside the corridor (safety margin) -> speed profile -> pure pursuit + speed control
-```
+The geometric driver (mask -> BEV corridor -> min-curvature QP -> pure pursuit) lives on `master`; this branch
+replaces it with a learned one. Plan:
 
 ```
-python -m donkey_seg_drive.calibrate                             # once per sim build / camera -> drive_calib.json
-python -m donkey_seg_drive.drive --seed 700001 --laps 2          # sim's own mask, live window
-python -m donkey_seg_drive.drive --seed 700001 --noise 0.5       # + synthetic segmentation errors
-python -m donkey_seg_drive.drive --scene warren --mask model --run runs/<run>
-python -m donkey_seg_drive.tune --seeds 700001 700002 --scenes warren --aggression 0.8 1.0   # headless comparison
+RGB -> SegNet (frozen, step 3) -> road mask -> DriveNet (CNN) -> steering angle + road-state class (single label)
+                                                    state probabilities (sequence) -> LSTM -> throttle, brake
 ```
 
-(`dsg-calibrate`, `dsg-drive`, `dsg-tune`.) Settings: `drive.yaml` (overrides only; defaults and comments in
-`src/donkey_seg_drive/config.py`). Window keys: ESC quit, R reset, SPACE pause, UP/DOWN aggression, M mask overlay.
+* Labels come from a **teacher**: an expert driver on a raceline computed from the generated track's geometry, with
+  steering perturbations so the data contains recoveries (the label is always the teacher's correction).
+* Training data: generated tracks only. Test: unseen generated seeds + the 4 existing scenes (closed loop).
+* "Nothing deterministic" applies at inference; any deterministic piece that stays is flagged and decided explicitly.
 
-| step | module | what |
-|---|---|---|
-| calibration | `calibrate.py` | camera height/pitch/focal length from the mask of straights of known width (+ vanishing point when yawed); steering curvature per unit and understeer; steady speed per throttle, top speed, braking, lateral grip |
-| geometry | `geometry.py` | flat-ground pinhole model, image <-> ground, BEV grid; **telemetry speed/position are divided by 8 by the sim** and converted to world metres here (`to_world`) |
-| perception | `perception.py` | threshold + morphological open/close; BEV projection up to 18 m; corridor traced from the car (road connected to the car only, small holes bridged, field-of-view edges never move the centre); robust smooth fit of the centreline and both edges (outlier sections down-weighted, never wider than measured + 0.15 m). Each frame stands alone (a cross-frame BEV memory was tried and made driving worse) |
-| planner | `planner.py` | minimum-curvature path inside the corridor minus a margin (car half width + `margin` + speed and distance terms), a small QP; speed = min(grip `sqrt(a_lat/kappa)`, steering reach), backward braking pass from the end of the visible corridor where the car must be slow enough for a `blind_radius` corner. `aggression` scales grip and braking |
-| control | `control.py` | pure pursuit with latency compensation (0.10 s measured frame -> effect), a farther preview target for earlier turn-in, understeer inversion + yaw-rate integral; throttle feedforward + PI, brake when too fast; fallback steering toward the road pixels when no corridor can be traced |
+Kept from the geometric driver: `calibrate.py` (camera, steering/understeer, throttle table, grip, braking ->
+`drive_calib.json`), `control.py` (curvature -> steering, speed -> throttle/brake; teacher only), `scoring.py`
+(lap scoring from ground truth), `session.py` (circuit loading / CLI), `geometry.py` (camera model, curvature,
+telemetry units: **the sim divides speed/position by 8**, `to_world` converts).
 
-**Latency** (measured, GPU): frame -> command 27.5 ms mean (model 15.6 ms, pipeline 10.4 ms), no telemetry frame
-skipped at 20 Hz; the steering takes effect on the next frame. At 30-40 m/s the car moves 1.5-2 m between frames,
-so the planner never plans beyond what it can see minus the reaction distance.
+```
+python -m donkey_seg_drive.calibrate        # once per sim build / camera -> drive_calib.json (dsg-calibrate)
+python -m donkey_seg_drive.raceline --seeds 700001 700003        # teacher raceline + plots -> out/raceline/
+python -m donkey_seg_drive.raceline --split train --no-plot      # summary over every train circuit
+python -m donkey_seg_drive.raceline --seeds 700001 --check-sim   # offline nodes == sim nodes? (starts the sim)
+python -m donkey_seg_drive.states --seeds 700001 700003          # road-state label maps -> out/states/
+python -m donkey_seg_drive.states --split train --no-plot        # class balance (by time = frames, and distance)
+python -m donkey_seg_drive.teacher --seed 700001 --laps 3 --no-record   # watch the teacher (sim), lap times
+python -m donkey_seg_drive.teacher --split train                 # record teacher_data/train/ (38 circuits)
+python -m donkey_seg_drive.teacher --split wander --wander       # SEGMENTATION data, teacher_data/wander/ (150 circuits)
+python -m donkey_seg_drive.data_check --split train [--deep]     # integrity + label stats -> out/teacher_check/
+python -m donkey_seg_drive.drive_data --split train              # cache_drive/train/ (decoded frames + labels)
+python -m donkey_seg_drive.train_drivenet                        # DriveNet -> runs_drive/<time>_drivenet_pred_k1/
+python -m donkey_seg_drive.train_drivenet --eval runs_drive/<run>   # re-evaluate (val circuits)
+python -m donkey_seg_drive.live_drivenet --scene warren --speed 12      # the model steers (sim), latest run
+python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow    # teacher drives, model predicts alongside
+```
 
-**Scoring** uses ground truth only for evaluation: laps from `activeNode` (accepted only if >= 70 % of the track
-length was driven), and on generated tracks the exact distance to the centreline (`gen_track return_nodes`), giving
-the margin between the car's side and the road edge every frame. Results go to `drive_results.jsonl`.
+**Step 2, teacher raceline** (`track.py`, `raceline.py`). Track geometry comes offline from the seed
+(`sdsandbox/tools/trackgen_ref.py`, the Python twin of the sim's generator; the sim shifts node 0 to the start
+position). Line: minimum-curvature QP over the closed track, inside the road minus car half width + `margin`,
+reweighted for node spacing and curvature peaks (IRLS toward min-max curvature + a smoothness term). Speed: grip limit + steering reach (calibrated understeer), then
+traction / braking passes inside the friction ellipse, scaled by `aggression`. Settings: `raceline:` in
+`src/donkey_seg_drive/config.py`. Tracks whose corners are tighter than full lock (~5.9 m radius) on a narrow road
+cannot be followed at the margin: there the margin drops to 0 locally (`relax_window`); what is still tighter than
+full lock is reported as `infeasible` samples (speed = `v_crawl`). On the train plan only `gen_s196815` and
+`gen_s337499` (4 m wide, 4.2-4.4 m hairpins) stay infeasible: no line through them is drivable.
 
-**Results** (sim mask, aggression 1.0, margin 0.4 m, 2 laps each, best flying lap):
+**Step 3, road-state labels** (`states.py`). Single label per position, describing the road (centreline) over the
+next `lookahead` m: `straight, fast_corner, medium_corner, tight_corner, chicane, corner_exit`. Corners are runs of
+|curvature| > 1/`r_straight` turning >= `min_turn_deg`; radius >= `r_fast` = fast, < `r_tight` = tight; two
+directions in view = chicane; past the apex with nothing else in view = corner_exit. Settings: `states:` in
+`config.py`.
 
-| track | lap | mean speed | resets | wheel over edge | min edge margin |
-|---|---|---|---|---|---|
-| gen 700001 (11.5 m wide, 265 m) | 11.3 s | 22 m/s | 0 | 0 frames | 3.2 m |
-| gen 700002 (11.8 m, 205 m) | 8.7 s | 22 m/s | 0 | 0 | 3.0 m |
-| gen 700003 (6.0 m, 179 m, tightest radius 4.7 m) | 11.5 s | 14 m/s | 0 | 0 | 0.06 m |
-| mini_monaco / warren / circuit_launch / roboracingleague_1 | 26.7 / 17.2 / 23.2 / 43.5 s | 9-23 m/s | 0 | - | - |
+**Step 4, teacher** (`teacher.py`). Drives the raceline in the sim: pose from telemetry (heading from yaw, referenced
+to the track direction at every reset and checked against the direction of motion), path tracking = raceline
+curvature feedforward + lateral / heading error feedback (gains from `lookahead`), from a pose predicted
+`latency_s` ahead with the measured yaw rate; speed = raceline speed -> throttle feedforward + PI / brake.
+Perturbation bursts (`teacher.perturb`) offset the EXECUTED steering / throttle; the labels are the clean teacher
+command. Off the road or stuck -> `reset_car` and a new episode. Recorded per circuit in
+`teacher_data/<split>/<circuit_id>/`: `images/`, `masks/` (sim mask), `meta.jsonl` (`label` = steering, throttle,
+brake, state, v_target; `exec`; `perturb`; `episode` / `step` for LSTM sequences; telemetry in world units; teacher
+diagnostics), `raceline.json`, `states.json`, `track_info.json`, `summary.json`. A circuit is written to
+`<id>.partial/` and renamed when complete; rerunning `--split` skips finished circuits. `exclude_seeds` drops
+the two undrivable tracks.
 
-With the trained model instead of the sim mask (`runs/20261114-004802_unet_resnet34_aug`, trained on the OLD build's
-data): mini_monaco 24.4 s and warren 41.6 s, 0 resets; circuit_launch and roboracingleague_1 fail (the model never
-saw tape-on-floor tracks). The driver is only as good as the mask: retrain on `generated_data_v2` (carpet tracks).
+**Wander mode** (`teacher.py --wander`, `teacher.wander`): segmentation data with the views the generated data
+lacked (the car outside the road, looking across / away from the track: what broke `roboracingleague_1`). The
+followed line is the raceline shifted by a random lateral offset (half the time 0.5-4 m beyond an edge), look-away
+bursts replace the steering, speed x 0.6 (6-22 m/s), every 3rd frame recorded. Split `wander` in
+`data_generation_config.yaml` (150 seeds in [500000, 700000), surface / edge colour / centre line balanced). Wander
+circuits are marked `mode: wander` and never enter the DriveNet / LSTM cache.
 
-With synthetic segmentation errors (`--noise`): 3/3 tracks, 0 resets at noise 0.3 (mean best lap 11.9 s) and 0.6
-(12.9 s), against 10.4 s without noise. Car limits (calibrated): top speed 42.7 m/s, grip 56 m/s2, braking 25 m/s2,
-minimum turning radius 5.9 m - corners tighter than that on narrow roads are only possible on a wide line.
+**Step 5, data check** (`data_check.py`): FAIL on missing files / broken sequences / bad labels, WARN on dropped
+telemetry and resets; label statistics per road state, class weights, validation split (first circuit per surface).
 
-Not done yet: an MPC controller (Howe et al. found it smoother than single-target steering in hairpins) and the
-map-based stage (one practice lap -> track map -> localisation -> whole-lap speed profile, their "MPC++", 15-20 %
-faster).
+**Step 6, DriveNet** (`drive_data.py`, `drivenet.py`, `train_drivenet.py`). RGB -> frozen SegNet
+(`drivenet.segnet_run`) -> road probability -> DriveNet (5 conv + 2 FC, ~1 M params, sky rows cropped, speed
+concatenated) -> steering (tanh, MSE) + road state (6 classes, class-weighted CE). Augmentation = the segmentation
+training's appearance pipeline + hflip (steering negated), applied before SegNet so DriveNet learns on imperfect
+masks; no geometric warp. `--input gt` (sim mask) and `--stack k` are ablations. Split by circuit (5 val circuits).
 
 ## Label caveats (SEGMENTATION.md)
 

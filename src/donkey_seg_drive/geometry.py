@@ -1,4 +1,4 @@
-"""Flat-ground pinhole camera: image pixel <-> ground point, and the bird's-eye-view (BEV) grid.
+"""Flat-ground pinhole camera (image pixel <-> ground point), curvature of a polyline, telemetry units.
 
 Frame: origin = the ground point under the camera, x to the right, z forward (metres).
 Camera at height h, pitched down by theta, focal length f (px), principal point (cx, cy) in pixel units
@@ -63,42 +63,18 @@ class CameraModel:
         return asdict(self)
 
 
-class BevGrid:
-    """Regular ground grid in the car frame; lut maps each cell to an image pixel (flat index) or -1."""
-
-    def __init__(self, cam: CameraModel, res: float, x_half: float, z_range: tuple[float, float], max_range: float):
-        self.cam, self.res = cam, res
-        self.xs = np.arange(-x_half, x_half + 1e-9, res)
-        self.zs = np.arange(z_range[0], z_range[1] + 1e-9, res)
-        self.x0, self.z0 = self.xs[0], self.zs[0]
-        self.nx, self.nz = len(self.xs), len(self.zs)
-        X, Z = np.meshgrid(self.xs, self.zs)            # (nz, nx)
-        self.X, self.Z = X, Z
-        u, v, ok = cam.ground_to_image(X, Z)
-        ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
-        ok &= (ui >= 0) & (ui < cam.width) & (vi >= 0) & (vi < cam.height_px) & (Z > 0) & (np.hypot(X, Z) <= max_range)
-        ok &= vi > cam.v_horizon + 1                      # rows right at the horizon span tens of metres
-        self.lut = np.where(ok, vi * cam.width + ui, -1)
-        self.visible = ok
-
-    def project(self, img: np.ndarray) -> np.ndarray:
-        """HxW image (float) -> (nz, nx) BEV, nan where the camera does not see the ground."""
-        flat = img.reshape(-1).astype(np.float32)
-        out = np.full(self.lut.shape, np.nan, np.float32)
-        out[self.visible] = flat[self.lut[self.visible]]
+def menger_curvature(p: np.ndarray, k: int = 2) -> np.ndarray:
+    """|curvature| from triangles (i-k, i, i+k); ends copied from the nearest interior value."""
+    n = len(p)
+    out = np.zeros(n)
+    if n < 2 * k + 1:
         return out
-
-    def lookup(self, bev: np.ndarray, x, z) -> np.ndarray:
-        """Nearest-cell values at points (nan outside the grid)."""
-        ix = np.rint((np.asarray(x) - self.x0) / self.res).astype(np.int64)
-        iz = np.rint((np.asarray(z) - self.z0) / self.res).astype(np.int64)
-        ok = (ix >= 0) & (ix < self.nx) & (iz >= 0) & (iz < self.nz)
-        out = np.full(np.shape(ix), np.nan, np.float32)
-        out[ok] = bev[iz[ok], ix[ok]]
-        return out
-
-    def to_cell(self, x, z):
-        return (np.asarray(x) - self.x0) / self.res, (np.asarray(z) - self.z0) / self.res
+    a, b, c = p[:-2 * k], p[k:-k], p[2 * k:]
+    ab, bc, ca = np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(a - c, axis=1)
+    cross = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+    out[k:-k] = 2 * np.abs(cross) / np.maximum(ab * bc * ca, 1e-9)
+    out[:k], out[-k:] = out[k], out[-k - 1]
+    return out
 
 
 # The sim divides speed, accel, position and velocity by 8 before sending them (sdsandbox

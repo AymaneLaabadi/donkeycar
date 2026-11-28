@@ -24,13 +24,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from donkey_seg_datagen.index import load_plan
 from donkey_seg_datagen.tracks import SURFACES
 
 from .augment import SegAugment, to_tensors
-from .cache import read_json, read_rows
+from .cache import extra_cache_name, read_json, read_rows
 
 
 class CachedSegDataset(Dataset):
@@ -131,12 +131,21 @@ def build_datasets(cfg: dict, return_meta: bool = False) -> dict[str, Dataset]:
 
     paths = prepare(cfg)
     rows = read_rows(paths["train"])
-    train_idx, val_idx = split_by_circuit(rows, resolve_val_circuits(cfg))
+    val_circuits = resolve_val_circuits(cfg)
+    train_idx, val_idx = split_by_circuit(rows, val_circuits)
+    aug = SegAugment(cfg["augment"], paths["textures"] / "textures.npy")
     if paths.get("materialized"):
         train = CachedSegDataset(paths["materialized"], return_meta=return_meta)
     else:
-        aug = SegAugment(cfg["augment"], paths["textures"] / "textures.npy")
         train = CachedSegDataset(paths["train"], train_idx, aug, return_meta)
+    extras = []
+    for src in cfg["data"].get("extra_train") or []:         # teacher recordings; val circuits always dropped
+        p = paths[extra_cache_name(src)]
+        r = read_rows(p)
+        keep = np.flatnonzero([x["circuit_id"] not in set(val_circuits) for x in r])
+        extras.append(CachedSegDataset(p, keep, aug, return_meta))
+    if extras:
+        train = ConcatDataset([train, *extras])
     out = {"train": train, "val": CachedSegDataset(paths["train"], val_idx, None, return_meta)}
     for split in ("test", "eval"):                # every other prepared split, never augmented
         if paths.get(split):

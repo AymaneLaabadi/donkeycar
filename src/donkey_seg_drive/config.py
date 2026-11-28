@@ -12,58 +12,107 @@ DEFAULTS: dict = {
     "calib_file": "drive_calib.json",
     "sim_config": "data_generation_config.yaml",
     "results_file": "drive_results.jsonl",
+    "trackgen_ref": "../sdsandbox/tools/trackgen_ref.py",   # offline twin of the sim's gen_track layout
     "camera": {
         "vfov_deg": 90.0,            # Donkey prefab camera (cam_config fov = 0); calibrate measures f
     },
-    "perception": {
-        "threshold": 0.5,            # road probability
-        "open_px": 3,                # remove false-road specks up to ~this size (px, odd)
-        "close_px": 5,               # fill false-background holes up to ~this size (px, odd)
-        "bev_res": 0.1,              # m per BEV cell
-        "bev_x": 10.0,               # BEV covers x in [-bev_x, bev_x]
-        "bev_z": [-3.0, 22.0],       # ... and z in this range (behind the camera = remembered road)
-        "max_range": 18.0,           # ignore ground farther than this (a far row spans metres)
-        "trace_step": 0.4,           # m between corridor cross-sections
-        "gap_bridge": 0.8,           # m: holes shorter than this in a cross-section count as road
-        "max_half_width": 9.0,       # m, cross-section half length
-        "fit_lambda": 20.0,          # edge-curve smoothing strength (higher = smoother edges)
-        "centre_lambda": 50.0,       # corridor centreline smoothing strength
-        "fit_tolerance": 0.15,       # m the fitted edge may lie outside the measured one
-        "max_jump": 1.0,             # m the corridor may shift sideways between sections
-        "min_turn_radius": 2.5,      # m, the trace never turns tighter
-        "max_trace": 20.0,           # m
-        "max_blind_start": 3.0,      # m of unseen ground allowed between the car and the first section
+    "car": {
+        "half_width": 0.78,          # m (car 1.55 m wide): edge margin in lap scoring
     },
-    "planner": {
-        "aggression": 1.0,           # fraction of calibrated grip and braking used (speed / safety knob)
-        "car_half_width": 0.78,      # m (car 1.55 m wide)
-        "margin": 0.4,               # m extra clearance to the road edge
-        "margin_per_speed": 0.03,    # + m per m/s
-        "margin_per_m": 0.01,        # + m per m ahead (far road is less certain)
-        "blind_radius": 3.0,         # m: be able to take a corner this tight right after the visible corridor
+    "raceline": {                    # teacher raceline (raceline.py)
+        "margin": 0.3,               # m kept between the car's side and the road edge (on top of car half width)
+        "relax_window": 10.0,        # m around a corner tighter than full lock where the margin drops to 0
+        "aggression": 0.85,          # fraction of calibrated grip / traction / braking used by the speed profile
         "v_max": 0.0,                # m/s cap, 0 = calibrated top speed
-        "v_crawl": 3.0,              # m/s when the corridor is too short to trust
-        "steer_reserve": 0.95,       # curvature beyond this fraction of full lock (at speed) is unreachable -> crawl
-        "min_corridor": 2.5,         # m
-        "react_s": 0.3,              # target speed = min of the profile over the next react_s seconds
-        "qp_iters": 120,
-        "curvature_window": 2.4,     # m chord over which path curvature is measured (shorter = noisier)
+        "v_crawl": 3.0,              # m/s floor (and the speed where the curvature cannot be steered)
+        "steer_reserve": 0.9,        # fraction of full lock the speed profile plans with (understeer reach)
+        "spacing": 0.5,              # m between raceline samples
+        "centre_weight": 1.0e-3,     # tiny pull to the centre: unique line on straights
+        "p_max": 8.0,                # 2 = plain min sum of curvature^2; higher = push down the sharpest corner (~min-max)
+        "smooth_weight": 1.0,        # weight of the plain term next to the peak term (0 = wavy curvature)
+        "out_dir": "out/raceline",   # plots / json
     },
-    "control": {
-        "latency_s": 0.10,           # camera frame -> actuation (measured 0.08-0.13 s)
-        "lookahead": [2.0, 0.25, 12.0],  # L = clip(a + b*v, a, c) metres
-        "preview_s": 0.6,            # second pursuit target this many seconds of travel farther ...
-        "preview_gain": 1.0,         # ... blended in (0..1) when it asks for a stronger turn the same way
-        "axle_offset": 0.0,          # m from the rear axle forward to the camera ground point
+    "states": {                      # road-state labels (states.py)
+        "lookahead": 15.0,           # m of road ahead the label describes (~ what the camera shows)
+        "r_straight": 40.0,          # m: gentler bends are flat out (sqrt(a_lat r) ~ top speed) -> not a corner
+        "r_fast": 18.0,              # m: corner radius >= this = fast corner (~29 m/s at aggression 0.85)
+        "r_tight": 8.0,              # m: radius < this = tight corner / hairpin (< ~20 m/s)
+        "min_turn_deg": 15.0,        # a bend turning less than this in total is not a corner
+        "min_run": 2.0,              # m: shorter label runs are merged into the previous label
+        "min_visible": 3.0,          # m of a corner that must be in view before it counts (no flicker at the far end)
+        "spacing": 0.5,              # m between centreline samples
+        "out_dir": "out/states",
+    },
+    "teacher": {                     # expert driver + data recording (teacher.py)
+        "out_dir": "teacher_data",   # <out_dir>/<split>/<circuit_id>/ (single tracks: <out_dir>/single/)
+        "frames_per_circuit": 1200,  # 60 s at 20 Hz (~5-8 laps) per circuit with --split
+        "exclude_seeds": [196815, 337499],   # no drivable line (hairpin tighter than full lock on a 4 m road)
+        "latency_s": 0.05,           # pose predicted this far ahead (true delay 0.08-0.13 s; under-compensating is
+                                     # the robust side: tested stable for true delays 0.05-0.15 s)
+        "lookahead": [2.5, 0.15, 8.0],       # tracking distance L = clip(a + b v, a, c), m (gains 1/L^2, 2/L)
+        "preview_s": 0.1,            # raceline curvature (feedforward) averaged over this much travel ahead
+        "react_s": 0.3,              # target speed = min raceline speed over the next react_s seconds
+        "speed_scale": 1.0,          # multiplies the raceline speed (the raceline already uses aggression)
+        "off_road_m": 0.5,           # car centre this far outside the road edge -> reset_car
+        "stuck_s": 4.0,              # slower than 1 m/s for this long -> reset_car
+        "perturb": {                 # DART-like bursts on the EXECUTED command (labels stay clean)
+            "rate_hz": 0.25,         # mean bursts per second (exponential gaps, ~every 4 s)
+            "duration_s": [0.3, 0.9],
+            "steer_amp": [0.10, 0.35],       # |steering offset|, random sign
+            "throttle_p": 0.3,       # chance a burst also offsets the throttle ...
+            "throttle_amp": [-0.4, 0.3],     # ... by this much (negative = lift / coast)
+            "min_speed": 5.0,        # m/s: no bursts below
+            "min_margin": 0.15,      # m: a burst stops when the car side gets this close to the road edge
+        },
+        "wander": {                  # --wander: SEGMENTATION data (views from off the road / across the track)
+            "frame_step": 3,         # record every 3rd frame (single track; with --split the plan's frame_step)
+            "p_out": 0.5,            # chance a new lateral target puts the car centre OUTSIDE the road ...
+            "out_m": [0.5, 4.0],     # ... by this much beyond the edge
+            "hold_m": [15.0, 40.0],  # metres a target is held before a new one is drawn
+            "slope": 0.25,           # max change of the lateral offset per metre travelled
+            "speed_scale": 0.6,      # x the raceline speed ...
+            "v_min": 6.0,            # ... floored (m/s; the raceline's crawl points would stall the car) ...
+            "v_max": 22.0,           # ... and capped (m/s)
+            "reset_extra_m": 3.0,    # reset only beyond out_m[1] + this outside the road
+            "burst": {               # look-away bursts (replace the perturbation settings in wander mode)
+                "rate_hz": 0.12, "duration_s": [0.4, 1.2], "steer_amp": [0.4, 1.0], "throttle_p": 0.0,
+                "min_speed": 4.0,
+                "start_margin": -1.5,    # m: a burst only starts while the car side is at most 1.5 m off the road
+                "min_margin": -3.0,      # m: ... and stops when it gets 3 m off (else frequent resets)
+                "replace": True,     # the burst steering REPLACES the teacher's (the car really turns away)
+            },
+        },
+    },
+    "drivenet": {                    # mask -> steering + road state (drivenet.py, train_drivenet.py)
+        "cache_dir": "cache_drive",  # decoded teacher frames (drive_data.py)
+        "out_dir": "runs_drive",
+        "segnet_run": "runs/20261118-215828_unet_resnet34_aug",   # frozen segmentation model
+        "segnet_checkpoint": "best.pt",
+        "textures": "cache_v2/textures/textures.npy",            # background-noise textures of the seg training
+        "input": "pred",             # pred = SegNet's mask (the real setting) | gt = the sim's mask (ablation)
+        "stack": 1,                  # masks per sample (this frame + k-1 before it)
+        "val_circuits": "auto_per_surface",   # or a list of circuit ids
+        "epochs": 30,
+        "batch_size": 128,
+        "num_workers": 6,            # Windows: spawn workers; the script is guarded by __main__
+        "lr": 1.0e-3,
+        "weight_decay": 1.0e-4,
+        "warmup_epochs": 1,
+        "steer_loss_weight": 20.0,   # loss = w * MSE(steering) + weighted CE(state)
+        "class_weight_cap": 5.0,
+        "seed": 0,
+        "model": {"crop_top": 40, "width_mult": 1.0, "dropout": 0.3, "speed_scale": 40.0},
+        "augment": {},               # overrides of donkey_seg_train AugmentConfig (affine is always off)
+    },
+    "control": {                     # low-level actuation of the teacher (control.py)
         "steer_rate": 20.0,          # max steering change per second (full range = 2); the sim applies it next frame
         "k_int_gain": 0.5,           # yaw-rate loop: integral gain on (desired - measured) curvature
         "kp": 0.03, "ki": 0.02, "i_max": 3.0,   # per m/s of speed error
         "kb": 0.05, "brake_deadband": 3.0,     # brake when this many m/s too fast
-        "lost_timeout_s": 1.0,       # no corridor for this long -> stop
     },
 }
 
-_PATH_KEYS = ("calib_file", "sim_config", "results_file")
+_PATH_KEYS = ("calib_file", "sim_config", "results_file", "trackgen_ref")
 
 
 def _merge(base: dict, over: dict, where: str = "") -> dict:
@@ -85,4 +134,10 @@ def load_config(path: str | Path | None = "drive.yaml") -> dict:
     for k in _PATH_KEYS:
         p = Path(cfg[k])
         cfg[k] = str(p if p.is_absolute() else (base_dir / p).resolve())
+    for sec in ("raceline", "states", "teacher"):
+        p = Path(cfg[sec]["out_dir"])
+        cfg[sec]["out_dir"] = str(p if p.is_absolute() else (base_dir / p).resolve())
+    for k in ("cache_dir", "out_dir", "segnet_run", "textures"):
+        p = Path(cfg["drivenet"][k])
+        cfg["drivenet"][k] = str(p if p.is_absolute() else (base_dir / p).resolve())
     return cfg

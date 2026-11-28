@@ -1,20 +1,16 @@
 # donkey_seg_drive configuration. Only overrides; defaults and comments: src/donkey_seg_drive/config.py.
 #
-#   python -m donkey_seg_drive.calibrate                         # once per sim build / camera -> drive_calib.json
-#   python -m donkey_seg_drive.drive --seed 700001 --laps 2      # sim mask (controller test)
-#   python -m donkey_seg_drive.drive --scene warren --mask model --run runs/<run>
-#   python -m donkey_seg_drive.tune --aggression 0.6 0.8 1.0     # lap time vs safety on several tracks
+#   python -m donkey_seg_drive.calibrate                    # once per sim build / camera -> drive_calib.json
+#   python -m donkey_seg_drive.raceline --seeds 700001      # teacher raceline + plot -> out/raceline/
 
 calib_file: drive_calib.json
 sim_config: data_generation_config.yaml
 results_file: drive_results.jsonl
+trackgen_ref: ../sdsandbox/tools/trackgen_ref.py
 
-planner:
-  aggression: 1.0         # fraction of the measured grip/braking used: the speed vs safety knob
-  margin: 0.4             # m kept between the car's side and the outer edge of the road
-  blind_radius: 3.0       # m: always slow enough for a corner this tight just past what is visible
+raceline:
+  margin: 0.2             # m between the car's side and the road edge
+  aggression: 0.95        # fraction of the calibrated grip / traction / braking
 
-perception:
-  fit_lambda: 20.0        # edge-curve smoothing strength
-  open_px: 3              # mask cleanup: remove false-road specks
-  close_px: 5             # mask cleanup: fill missed-road holes
+drivenet:
+  segnet_run: runs/20261123-004421_unet_resnet34_aug

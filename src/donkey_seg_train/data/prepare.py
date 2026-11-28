@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from donkey_seg_datagen.index import splits
+from donkey_seg_datagen.index import load_index, splits
 
 from .cache import build_split_cache, read_rows
 from .materialize import materialize_train
@@ -38,7 +38,17 @@ def prepare(cfg: dict, force: bool = False, only: str | None = None, log=print) 
     if not (root / "train" / "plan.json").exists():
         raise FileNotFoundError(f"no train/plan.json under {root}; collect data first")
     for split in ["train"] + [s for s in splits(root) if s != "train"]:
+        if split != "train" and not load_index(root, split):
+            # a plan with no manual frames, e.g. 'wander' (its plan lives here, its frames are teacher recordings,
+            # added through data.extra_train)
+            log(f"[cache] {split}: plan.json but no frames under {root / split}, skipped")
+            continue
         paths[split] = build_split_cache(root, split, cache_dir, force and run("cache"), log=log)
+    # Step 1b: extra training sources (teacher recordings: driving and wander mode)
+    for src in d.get("extra_train") or []:
+        p = build_split_cache(src["root"], src["split"], cache_dir, force and run("cache"), log=log,
+                              every=src["every"])
+        paths[p.name] = p
 
     # Step 2
     t = cfg["textures"]

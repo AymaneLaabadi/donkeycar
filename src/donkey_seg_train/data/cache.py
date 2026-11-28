@@ -99,6 +99,32 @@ def source_fingerprint(root: Path, split: str) -> str:
     return h.hexdigest()
 
 
+def load_dir_index(root: Path, split: str, every: int = 1) -> list[dict]:
+    """Frames of a teacher-layout split (<root>/<split>/<circuit_id>/ with summary.json = finished; no plan.json),
+    every `every`-th frame of each circuit, with absolute image_path / mask_path."""
+    out = []
+    base = Path(root) / split
+    for d in sorted(p for p in base.iterdir() if p.is_dir() and not p.name.endswith(".partial")
+                    and (p / "summary.json").exists()):
+        for r in (json.loads(l) for l in (d / "meta.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()):
+            if r["frame"] % every == 0:
+                out.append(dict(r, image_path=str(d / r["image_file"]), mask_path=str(d / r["mask_file"])))
+    return out
+
+
+def dir_fingerprint(root: Path, split: str, every: int) -> str:
+    h = hashlib.sha1(f"every={every}\n".encode())
+    for f in sorted((Path(root) / split).glob("*/summary.json")):
+        m = f.parent / "meta.jsonl"
+        st = m.stat()
+        h.update(f"{f.parent.name}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def extra_cache_name(src: dict) -> str:
+    return f"extra_{Path(src['root']).name}_{src['split']}_e{src['every']}"
+
+
 def _slim(i: int, r: dict) -> dict:
     """Fields training may want later (steering for a control head, cte for analysis, ...)."""
     tel, ctl, trk = r.get("telemetry") or {}, r.get("control") or {}, r.get("track") or {}
@@ -122,13 +148,23 @@ def _slim(i: int, r: dict) -> dict:
 
 
 def build_split_cache(root: str | Path, split: str, cache_dir: str | Path, force: bool = False,
-                      threads: int = 8, log=print) -> Path:
+                      threads: int = 8, log=print, every: int | None = None) -> Path:
+    """every=None: a datagen split (plan.json). every=N: a teacher-layout split (extra training source), every N-th
+    frame, cached as <cache_dir>/extra_<root name>_<split>_e<N>."""
     root, cache_dir = Path(root), Path(cache_dir)
-    out = cache_dir / split
-    rows = load_index(root, split)
-    if not rows:
-        raise FileNotFoundError(f"no frames for split '{split}' under {root} (missing plan.json?)")
-    fp = source_fingerprint(root, split)
+    if every is None:
+        out = cache_dir / split
+        rows = load_index(root, split)
+        if not rows:
+            raise FileNotFoundError(f"no frames for split '{split}' under {root} (missing plan.json?)")
+        fp = source_fingerprint(root, split)
+    else:
+        out = cache_dir / extra_cache_name({"root": str(root), "split": split, "every": every})
+        rows = load_dir_index(root, split, every)
+        if not rows:
+            raise FileNotFoundError(f"no finished circuits under {root / split}")
+        fp = dir_fingerprint(root, split, every)
+    split = out.name
     info = read_json(out / "info.json")
     if not force and info and info.get("version") == CACHE_VERSION and info.get("fingerprint") == fp:
         log(f"[cache] {split}: up to date ({info['n']} frames) -> {out}")

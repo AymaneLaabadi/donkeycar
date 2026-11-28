@@ -13,6 +13,11 @@ data:
   batch_size: 32
   num_workers: 4                # Windows: keep the training script under `if __name__ == "__main__":`
   seed: 0                       # global seed: python, numpy, torch, shuffle order
+  # Extra TRAINING data recorded by the teacher (frames of the val circuits are always dropped; val / test / eval
+  # stay the manual data, so the numbers compare with earlier runs). Remove both lines for a manual-data-only run.
+  extra_train:
+    - {root: teacher_data, split: train, every: 4}    # teacher driving at 20 Hz -> every 4th frame (~10k)
+    - {root: teacher_data, split: wander, every: 1}   # wander mode, already every 3rd frame (~30k)
 
 train:                          # python -m donkey_seg_train.train [--no-augment] [--model M] [--resume runs/<run>/last.pt]
   epochs: 40

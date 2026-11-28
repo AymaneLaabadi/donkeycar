@@ -27,6 +27,10 @@ DEFAULTS: dict = {
         "pin_memory": True,
         "persistent_workers": True,
         "seed": 0,                         # global seed (python, numpy, torch, shuffle order)
+        # Extra TRAINING sources with the teacher layout (<root>/<split>/<circuit_id>/{images,masks,meta.jsonl,
+        # summary.json}, no plan.json), e.g. {root: teacher_data, split: wander, every: 1}. `every`: keep every
+        # N-th frame. Frames of the val circuits are always dropped (no leakage); val / test / eval are unchanged.
+        "extra_train": [],
     },
     "train": {
         "epochs": 30,
@@ -76,5 +80,14 @@ def load_config(path: str | Path | None = "train.yaml") -> dict:
     for sec, key in _PATH_KEYS:
         p = Path(cfg[sec][key])
         cfg[sec][key] = str(p if p.is_absolute() else (base_dir / p).resolve())
+    extra = []
+    for k, e in enumerate(cfg["data"]["extra_train"] or []):
+        unknown = set(e) - {"root", "split", "every"}
+        if unknown or "root" not in e or "split" not in e:
+            raise KeyError(f"data.extra_train[{k}] needs root + split (+ every), got {sorted(e)}")
+        p = Path(e["root"])
+        extra.append({"root": str(p if p.is_absolute() else (base_dir / p).resolve()), "split": str(e["split"]),
+                      "every": int(e.get("every", 1))})
+    cfg["data"]["extra_train"] = extra
     AugmentConfig.from_dict(cfg["augment"])  # validate early, not inside a worker
     return cfg

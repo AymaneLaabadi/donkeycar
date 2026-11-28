@@ -60,6 +60,15 @@ splits:
     seed_range: [900000, 1000000]
     plan_seed: 12
     stratify: [surface]
+  wander:                 # recorded by the TEACHER in wander mode (python -m donkey_seg_drive.teacher --split wander
+                          # --wander), not by hand: segmentation data with off-road / across-the-track views
+    kind: generated
+    circuits: 150         # 30 per surface family
+    frames: 200           # saved frames per circuit
+    frame_step: 3         # every 3rd telemetry frame (20 Hz -> ~7 per second)
+    seed_range: [500000, 700000]
+    plan_seed: 13
+    stratify: [surface, edge_color, centre_mode]
   eval:                   # the four existing scenes, never used for training
     kind: scenes
     scenes: [mini_monaco, warren, circuit_launch, roboracingleague_1]

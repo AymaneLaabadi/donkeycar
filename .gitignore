@@ -14,6 +14,7 @@ out/
 out_*/
 generated_data/
 generated_data_v2/
+teacher_data/
 *.log
 .claude/
 
@@ -21,6 +22,8 @@ generated_data_v2/
 cache/
 cache_v2/
 runs/
+cache_drive/
+runs_drive/
 
 # donkey_seg_drive run logs (drive_calib.json is kept: it is the measured calibration of the sim build)
 drive_results.jsonl

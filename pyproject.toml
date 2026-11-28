@@ -30,8 +30,6 @@ dsg-preview = "donkey_seg_datagen.preview:main"
 dsg-prepare = "donkey_seg_train.data.prepare:main"
 dsg-preview-aug = "donkey_seg_train.data.preview:main"
 dsg-calibrate = "donkey_seg_drive.calibrate:main"
-dsg-drive = "donkey_seg_drive.drive:main"
-dsg-tune = "donkey_seg_drive.tune:main"
 
 [dependency-groups]
 # Not needed by the package; for notebooks/ only:  uv sync --extra torch --group notebooks
