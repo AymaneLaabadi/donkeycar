@@ -68,3 +68,17 @@ augment:
   cutout_p: 0.5
   cutout_holes: [1, 4]
   cutout_size: [0.05, 0.15]
+  # 3. Indoor scene (data/indoor.py): ceiling, walls, props, light pools painted on NON-road pixels, because the
+  #    eval scenes warren / circuit_launch / roboracingleague_1 are indoors and every gen_track road is open-air.
+  #    Set indoor_p: 0 for a run comparable with the earlier ones.
+  indoor_p: 0.3
+  indoor_horizon: [38.0, 50.0]          # horizon row at 120 px (calibrated ~44)
+  indoor_ceiling_p: 0.9
+  indoor_ceiling_height: [2.0, 7.0]     # m above the camera
+  indoor_walls_p: 0.7
+  indoor_wall_dist: [8.0, 40.0]         # m
+  indoor_floor_p: 0.7                   # indoor floor below the wall: grey / green / blue / carpet, textured
+  indoor_props: [0, 4]
+  indoor_props_on_road_p: 0.15          # prop ON the road -> its pixels become background (seg only)
+  indoor_light_pools_p: 0.5
+  indoor_feather: 3
