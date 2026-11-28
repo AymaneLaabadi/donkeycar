@@ -42,6 +42,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
 
+from .indoor import indoor_scene
+
 IGNORE_INDEX = 255
 
 
@@ -75,6 +77,18 @@ class AugmentConfig:
     cutout_p: float = 0.5
     cutout_holes: tuple = (1, 4)
     cutout_size: tuple = (0.05, 0.15)        # hole side as a fraction of the image side
+    # --- indoor scene (indoor.py): ceiling / walls / props / light pools on NON-road pixels -------------
+    indoor_p: float = 0.0                    # probability per sample (0 = off; train.yaml turns it on)
+    indoor_horizon: tuple = (38.0, 50.0)     # horizon row at 120 px height (calibrated ~44; covers the affine tilt)
+    indoor_ceiling_p: float = 0.9
+    indoor_ceiling_height: tuple = (2.0, 7.0)    # m above the camera
+    indoor_walls_p: float = 0.7
+    indoor_wall_dist: tuple = (8.0, 40.0)    # m from the camera
+    indoor_floor_p: float = 0.7              # indoor floor below the wall (grey / green / blue / carpet, textured)
+    indoor_props: tuple = (0, 4)             # boxes / cones / barriers on the ground
+    indoor_props_on_road_p: float = 0.0      # chance a prop stands ON the road (its pixels -> mask 0); seg only
+    indoor_light_pools_p: float = 0.5
+    indoor_feather: int = 3                  # px, odd; softens the layer edge along the road boundary
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "AugmentConfig":
@@ -84,6 +98,8 @@ class AugmentConfig:
         if unknown:
             raise KeyError(f"unknown augment keys: {sorted(unknown)}")
         cfg = cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+        if cfg.indoor_feather % 2 == 0:
+            raise ValueError("indoor_feather must be odd")
         if cfg.background_feather % 2 == 0:
             raise ValueError("background_feather must be odd")
         return cfg
@@ -221,7 +237,8 @@ class TextureBank:
     def __bool__(self) -> bool:
         return self.path is not None
 
-    def sample(self, h: int, w: int) -> torch.Tensor:
+    def sample(self, h: int, w: int, gray: bool = False) -> torch.Tensor:
+        """Random h x w crop -> 3xHxW float [0, 1] (gray=True: HxW channel mean; same random draws)."""
         if self._arr is None:
             self._arr = np.load(self.path, mmap_mode="r")
         k = _randint(0, len(self._arr) - 1)
@@ -230,7 +247,11 @@ class TextureBank:
             raise ValueError(f"texture bank is {th}x{tw} but frames are {h}x{w}; "
                              f"set textures.size >= [{h}, {w}] (2x recommended) in train.yaml")
         y, x = _randint(0, th - h), _randint(0, tw - w)
-        tex = torch.from_numpy(np.array(self._arr[k, y:y + h, x:x + w])).permute(2, 0, 1).float() / 255.0
+        crop = self._arr[k, y:y + h, x:x + w]
+        if gray:
+            tex = torch.from_numpy(crop.mean(axis=2, dtype=np.float32) / np.float32(255.0))
+        else:
+            tex = torch.from_numpy(np.array(crop)).permute(2, 0, 1).float() / 255.0
         if _rand() < 0.5:
             tex = tex.flip(-1)
         if _rand() < 0.5:
@@ -286,7 +307,7 @@ class SegAugment:
 
     `surface` is the sample's track surface (meta 'surface'; "" / None if unknown); surfaces in
     background_skip_surfaces never get background noise. `params` records what was done (hflip,
-    background) so the dataset can keep side labels consistent: a flipped frame has steering -> -steering.
+    background, indoor) so the dataset can keep side labels consistent: a flipped frame has steering -> -steering.
     """
 
     def __init__(self, cfg: AugmentConfig | dict | None = None, textures: str | Path | None = None):
@@ -296,7 +317,7 @@ class SegAugment:
     def __call__(self, img_u8: np.ndarray, mask_u8: np.ndarray, surface: str | None = None):
         img, mask = to_tensors(img_u8, mask_u8)
         c = self.cfg
-        params = {"hflip": False, "background": False}
+        params = {"hflip": False, "background": False, "indoor": False}
         if not c.enabled:
             return img, mask, params
         _, h, w = img.shape
@@ -310,7 +331,12 @@ class SegAugment:
                                _u(-c.rotate_deg, c.rotate_deg), _u(*c.scale))
 
         # 2-7. appearance -------------------------------------------------------------------
-        if self.bank and _rand() < c.background_p and surface not in c.background_skip_surfaces:
+        # Indoor scene replaces the open-air background, so it excludes the background noise on that sample.
+        if c.indoor_p > 0 and _rand() < c.indoor_p:   # no extra draw when off: old runs reproduce exactly
+            img, mask, _ = indoor_scene(img, mask, c, bank=self.bank)
+            params["indoor"] = True
+        if self.bank and _rand() < c.background_p and surface not in c.background_skip_surfaces \
+                and not params["indoor"]:
             img = background_noise(img, mask, self.bank, c)
             params["background"] = True
         if _rand() < c.shadow_p:

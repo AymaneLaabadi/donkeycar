@@ -220,6 +220,28 @@ them. Texturing the background there would teach the shortcut "textured = not ro
 `surface` is in `augment.background_skip_surfaces` (default `[carpet]`) never get background noise. All
 other augmentations are unchanged (the random draw still happens, so the rest of the pipeline is identical).
 
+**Indoor scenes** (`data/indoor.py`, `augment.indoor_*` in `train.yaml`). Every `gen_track` road is open-air, but
+three of the four eval scenes (`warren`, `circuit_launch`, `roboracingleague_1`) are indoors. With probability
+`indoor_p` (default 0 in code, 0.3 in `train.yaml`) a sample gets an indoor scene painted on its **non-road** pixels,
+with pinhole geometry from `drive_calib.json` (f = 61.5 px, camera height 1.68 m, horizon ~ row 44):
+
+* ceiling: a plane 2-7 m above the camera with beams and light panels laid out in metres (they converge toward
+  the vanishing point), rotated relative to the car, fading into a dark far colour;
+* walls: a vertical plane 8-40 m away that meets the ceiling on the same row, with panel seams, doors and
+  shelving units of coloured boxes;
+* props: boxes, cones and striped barriers standing on the ground plane, sized in metres. Background props never
+  touch road pixels; with `indoor_props_on_road_p` a prop may stand ON the road and its pixels become background
+  (an obstacle is not drivable). DriveNet forces that option to 0 (its steering label assumes a clear road);
+* floor (`indoor_floor_p`): the non-road ground below the wall's bottom row (below the horizon without a wall)
+  becomes an indoor floor: concrete / epoxy grey, dull green or blue, or carpet tones, with a mild texture-bank
+  crop (fine value noise without a bank) and slight darkening toward the horizon; props and light pools sit on top;
+* light pools: soft bright ellipses on the floor (all pixels; lighting does not change labels).
+
+The layer edge is feathered (`indoor_feather`), the indoor scene and the background noise never apply to the same
+sample, and the colour jitter runs afterwards. With `indoor_p: 0` no extra random draw happens, so earlier runs
+reproduce exactly. `python -m donkey_seg_train.data.preview --indoor` shows it on every view; the label guarantees
+are tested in `tests/test_indoor.py` (`uv run --extra torch --with pytest pytest tests -q`).
+
 ## 3. Train and evaluate (PyTorch)
 
 ```

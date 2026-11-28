@@ -183,6 +183,7 @@ def make_augment(aug_cfg: dict | None, textures: str | None):
     from donkey_seg_train.data.augment import AugmentConfig, SegAugment
     d = dict(aug_cfg or {})
     d["affine_p"] = 0.0
+    d["indoor_props_on_road_p"] = 0.0   # an obstacle on the road would invalidate the steering label
     tex = textures if textures and Path(textures).exists() else None
     return SegAugment(AugmentConfig.from_dict(d), tex)
 
