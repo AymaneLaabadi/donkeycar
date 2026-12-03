@@ -130,6 +130,14 @@ def build_datasets(cfg: dict, return_meta: bool = False) -> dict[str, Dataset]:
     from .prepare import prepare   # idempotent: a no-op when everything is up to date
 
     paths = prepare(cfg)
+    if cfg["data"].get("manifest"):                     # balanced dataset: train / val straight from the manifest
+        aug = SegAugment(cfg["augment"], paths["textures"] / "textures.npy")
+        out = {"train": CachedSegDataset(paths["manifest_train"], None, aug, return_meta),
+               "val": CachedSegDataset(paths["manifest_val"], None, None, return_meta)}
+        for split in ("test", "eval"):
+            if paths.get(split):
+                out[split] = CachedSegDataset(paths[split], None, None, return_meta)
+        return out
     rows = read_rows(paths["train"])
     val_circuits = resolve_val_circuits(cfg)
     train_idx, val_idx = split_by_circuit(rows, val_circuits)

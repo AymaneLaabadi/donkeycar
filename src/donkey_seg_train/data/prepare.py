@@ -35,17 +35,31 @@ def prepare(cfg: dict, force: bool = False, only: str | None = None, log=print) 
         return only is None or only == step
 
     # Step 1: every split with a plan.json (train first; eval = the existing scenes, evaluation only)
-    if not (root / "train" / "plan.json").exists():
-        raise FileNotFoundError(f"no train/plan.json under {root}; collect data first")
-    for split in ["train"] + [s for s in splits(root) if s != "train"]:
+    manifest = bool(d.get("manifest"))
+    if not manifest and not (root / "train" / "plan.json").exists():
+        raise FileNotFoundError(
+            f"no data.manifest in train.yaml and no train/plan.json under {root}: build the balanced dataset "
+            "(python -m donkey_seg_datagen.balanced) and set data.manifest: datasets/balanced_v2/manifest.json")
+    # with a manifest, train / val come from it (Step 1b); from the datagen splits only the test sets are cached
+    todo = [s for s in ("test", "eval") if s in splits(root)] if manifest else         ["train"] + [s for s in splits(root) if s != "train"]
+    for split in todo:
         if split != "train" and not load_index(root, split):
             # a plan with no manual frames, e.g. 'wander' (its plan lives here, its frames are teacher recordings,
             # added through data.extra_train)
             log(f"[cache] {split}: plan.json but no frames under {root / split}, skipped")
             continue
         paths[split] = build_split_cache(root, split, cache_dir, force and run("cache"), log=log)
-    # Step 1b: extra training sources (teacher recordings: driving and wander mode)
-    for src in d.get("extra_train") or []:
+    # Step 1b: balanced dataset manifest (train / val frames), or extra training sources
+    if d.get("manifest"):
+        import json as _json
+        from donkey_seg_datagen.balanced import manifest_fingerprint, manifest_rows
+        man = _json.loads(Path(d["manifest"]).read_text(encoding="utf-8"))
+        for part in ("train", "val"):
+            name = f"manifest_{man['name']}_{part}"
+            paths[f"manifest_{part}"] = build_split_cache(
+                root, part, cache_dir, force and run("cache"), log=log,
+                rows_fp=(manifest_rows(man, part), manifest_fingerprint(man, part), name))
+    for src in ([] if d.get("manifest") else d.get("extra_train") or []):
         p = build_split_cache(src["root"], src["split"], cache_dir, force and run("cache"), log=log,
                               every=src["every"])
         paths[p.name] = p

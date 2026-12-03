@@ -13,4 +13,5 @@ raceline:
   aggression: 0.95        # fraction of the calibrated grip / traction / braking
 
 drivenet:
-  segnet_run: runs/20261123-004421_unet_resnet34_aug
+  segnet_run: runs/20261203-022405_small_unet_aug
+  manifest: datasets/balanced_v2/manifest.json

@@ -15,12 +15,12 @@ from pathlib import Path
 
 import yaml
 
-from .tracks import STRATIFY_VALUES
+from .tracks import OVERRIDE_KEYS, STRATIFY_VALUES
 
 CAMERA_KEYS = ("img_w", "img_h", "img_d", "img_enc", "fov", "offset_x", "offset_y", "offset_z",
                "rot_x", "rot_y", "rot_z", "fish_eye_x", "fish_eye_y")
 SPLIT_KEYS = {
-    "generated": {"kind", "circuits", "frames", "frame_step", "seed_range", "plan_seed", "stratify"},
+    "generated": {"kind", "circuits", "frames", "frame_step", "seed_range", "plan_seed", "stratify", "overrides"},
     "scenes": {"kind", "scenes", "frames", "frame_step"},
 }
 
@@ -102,6 +102,18 @@ def validate(cfg: dict) -> None:
             bad = [k for k in strat if k not in STRATIFY_VALUES]
             if bad:
                 _fail(f"{w}.stratify has invalid keys {bad}; allowed gen_track overrides: {list(STRATIFY_VALUES)}")
+            ov = s.get("overrides", {})
+            if not isinstance(ov, dict):
+                _fail(f"{w}.overrides must be a mapping of gen_track overrides")
+            bad = [k for k in ov if k not in OVERRIDE_KEYS or k == "return_nodes"]
+            if bad:
+                _fail(f"{w}.overrides has invalid keys {bad}; allowed: {[k for k in OVERRIDE_KEYS if k != 'return_nodes']}")
+            both = set(ov) & set(strat)
+            if both:
+                _fail(f"{w}: {sorted(both)} both in stratify and overrides")
+            for k, v in ov.items():
+                if isinstance(v, list) and not v:
+                    _fail(f"{w}.overrides.{k} is an empty list")
         else:
             sc = s.get("scenes")
             if not isinstance(sc, list) or not sc:

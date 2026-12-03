@@ -1,0 +1,32 @@
+# Balanced dataset (python -m donkey_seg_datagen.balanced): 7 cells of equal size. Paths are relative to this file.
+#
+#   6 generated cells = 3 track types (classic, folded = close segments, wide = 18-28 m) x (teacher driving, wander):
+#     20 tracks per surface family per cell (16 train + 4 val, split BY TRACK), 143 frames per track
+#     -> 80 tracks x 143 = 11 440 train + 20 x 143 = 2 860 val frames per cell
+#   1 scene cell = roboracingleague_1 + circuit_launch, recorded by hand (segmentation only):
+#     5 720 train frames per scene (session 1) + 1 430 val frames per scene (separate session 2)
+#     -> 11 440 train + 2 860 val frames
+#   total: 80 080 train + 20 020 val frames. Unseen test: mini_monaco + warren (split eval), never trained on.
+#
+# Segmentation trains on the listed frames (train.yaml data.manifest); DriveNet / LSTM on the train / val TRACKS of
+# the *_drive cells at the full 20 Hz (drive.yaml drivenet.manifest). Augmentation (noise, clutter, ...) is applied
+# on top, at training time; the teacher's steering perturbations are part of the driving recordings.
+
+name: balanced_v2
+out_dir: datasets
+frames_per_track: 143
+tracks_per_surface: 20
+val_per_surface: 4
+seed: 0
+
+cells:
+  classic_drive:  [teacher_data/classic_drive]
+  classic_wander: [teacher_data/classic_wander]
+  folded_drive:   [teacher_data/folded_drive]
+  folded_wander:  [teacher_data/folded_wander]
+  wide_drive:     [teacher_data/wide_drive]
+  wide_wander:    [teacher_data/wide_wander]
+  scenes:
+    train: [generated_data_v2/scenes_train]
+    val:   [generated_data_v2/scenes_val]
+    frames_per_scene: {train: 5720, val: 1430}

@@ -238,6 +238,24 @@ def compute_raceline(track: Track, calib: dict, cfg: dict) -> Raceline:
         if r[5][2] < bad:                           # keep the relaxed line only if it really helps
             margin_nodes, relaxed = trial, int(len(np.unique(idx)))
             a, xy, par, seg, kap, (v, v_lim, bad) = r
+    centred = 0
+    for _ in range(3):
+        # fallback: where the line is STILL tighter than full lock, pull it onto the centreline (+- centre_band m).
+        # The min-curvature line can pinch turns of more than 180 deg (keyhole / lollipop hairpins of the folded
+        # layouts) below the centreline's own radius; the centreline there is drivable (gen_track min_radius).
+        if not bad:
+            break
+        node_of = np.floor(par).astype(int) % track.n
+        hot = np.unique(node_of[np.abs(kap) > abs(calib["steer"]["k_steer"])])
+        w = int(math.ceil(p["relax_window"] / (track.length() / track.n)))
+        idx = np.unique((hot[:, None] + np.arange(-w, w + 1)[None, :]).ravel() % track.n)
+        trial = margin_nodes.copy()
+        trial[idx] = np.maximum(trial[idx], track.width / 2 - car_half - p["centre_band"])
+        r = _build(track, calib, p, trial, car_half)
+        if r[5][2] >= bad:
+            break
+        margin_nodes, centred = trial, centred + len(idx)
+        a, xy, par, seg, kap, (v, v_lim, bad) = r
     s = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
     d = np.roll(xy, -1, axis=0) - np.roll(xy, 1, axis=0)
     heading = np.arctan2(d[:, 1], d[:, 0])
@@ -249,6 +267,7 @@ def compute_raceline(track: Track, calib: dict, cfg: dict) -> Raceline:
     lap = float(np.sum(seg / np.maximum(0.5 * (v + np.roll(v, -1)), 0.1)))
     params = {"aggression": p["aggression"], "margin": p["margin"], "car_half_width": car_half,
               "half_free": round(max(track.width / 2 - car_half - p["margin"], 0.0), 3), "relaxed_nodes": relaxed,
+              "centred_nodes": centred,
               "spacing": p["spacing"], "v_max": p["v_max"], "steer_reserve": p["steer_reserve"],
               "seed": track.seed, "width": track.width, "source": track.source}
     return Raceline(s, xy, heading, kap, v, v_lim, offset, margin, float(seg.sum()), lap, bad, params)
@@ -299,7 +318,7 @@ def plot(track: Track, rl: Raceline, path: Path, title: str) -> None:
 
 
 # ---------------------------------------------------------------------------- CLI
-def plan_circuits(cfg: dict, split: str) -> list[tuple[int, float | None]]:
+def plan_circuits(cfg: dict, split: str) -> list[tuple[int, dict]]:
     from donkey_seg_datagen.config import load_config as load_sim_config
     sim_cfg = load_sim_config(cfg["sim_config"])
     plan = Path(sim_cfg["output"]["dir"]) / split / "plan.json"
@@ -310,9 +329,22 @@ def plan_circuits(cfg: dict, split: str) -> list[tuple[int, float | None]]:
     for c in circuits:
         if c.get("seed") is None:
             continue
-        rw = (c.get("overrides") or {}).get("road_width")
-        out.append((int(c["seed"]), float(rw) if rw is not None else None))
+        out.append((int(c["seed"]), dict(c.get("overrides") or {})))
     return out
+
+
+def add_layout_args(ap) -> None:
+    ap.add_argument("--layout", choices=["default", "folded"], help="gen_track layout override (with --seeds)")
+    ap.add_argument("--min-gap", type=float, help="gen_track min_gap override, m (with --seeds)")
+    ap.add_argument("--max-gap", type=float, help="gen_track max_gap override, m (folded, with --seeds)")
+    ap.add_argument("--min-radius", type=float, help="gen_track min_radius override, m (with --seeds)")
+
+
+def cli_overrides(args) -> dict:
+    ov = {"road_width": getattr(args, "road_width", None), "layout": getattr(args, "layout", None),
+          "min_gap": getattr(args, "min_gap", None), "max_gap": getattr(args, "max_gap", None),
+          "min_radius": getattr(args, "min_radius", None)}
+    return {k: v for k, v in ov.items() if v is not None}
 
 
 def check_sim(cfg: dict, seeds: list[int], road_width: float | None) -> None:
@@ -347,6 +379,7 @@ def main(argv=None) -> None:
     src.add_argument("--seeds", type=int, nargs="+")
     src.add_argument("--split", help="every generated circuit of <output.dir>/<split>/plan.json")
     ap.add_argument("--road-width", type=float, help="road_width override (with --seeds)")
+    add_layout_args(ap)
     ap.add_argument("--aggression", type=float)
     ap.add_argument("--margin", type=float)
     ap.add_argument("--no-plot", action="store_true")
@@ -364,14 +397,14 @@ def main(argv=None) -> None:
             cfg["raceline"][k] = getattr(args, k)
     calib = load_calib(cfg["calib_file"])
     out_dir = Path(cfg["raceline"]["out_dir"])
-    todo = [(s, args.road_width) for s in args.seeds] if args.seeds else plan_circuits(cfg, args.split)
+    todo = [(s, cli_overrides(args)) for s in args.seeds] if args.seeds else plan_circuits(cfg, args.split)
     print(f"aggression {cfg['raceline']['aggression']}, margin {cfg['raceline']['margin']} m "
           f"(+ car half width {cfg['car']['half_width']} m)")
     print(f"{'circuit':>12} {'width':>6} {'length':>7} {'min R':>6} {'free':>5} {'lap':>7} {'mean':>6} "
           f"{'vmin':>5} {'vmax':>5} {'bad':>4} {'m=0':>4}")
     rows = []
     for seed, rw in todo:
-        tr = Track.from_seed(seed, cfg["trackgen_ref"], rw)
+        tr = Track.from_seed(seed, cfg["trackgen_ref"], overrides=rw)
         rl = compute_raceline(tr, calib, cfg)
         k_c = np.abs(signed_curvature_closed(tr.nodes, 1, 0)).max()
         rows.append(rl)

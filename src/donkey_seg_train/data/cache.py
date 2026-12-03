@@ -144,15 +144,22 @@ def _slim(i: int, r: dict) -> dict:
         # default DataLoader collate works on meta dicts.
         **{k: str(trk.get(k) or "") for k in TRACK_KEYS},
         "scene": str(r.get("scene") or trk.get("scene") or ""),
+        "cell": str(r.get("cell") or ""),               # balanced dataset cell (classic_drive, ...); "" otherwise
     }
 
 
 def build_split_cache(root: str | Path, split: str, cache_dir: str | Path, force: bool = False,
-                      threads: int = 8, log=print, every: int | None = None) -> Path:
+                      threads: int = 8, log=print, every: int | None = None, rows_fp: tuple | None = None) -> Path:
     """every=None: a datagen split (plan.json). every=N: a teacher-layout split (extra training source), every N-th
-    frame, cached as <cache_dir>/extra_<root name>_<split>_e<N>."""
+    frame, cached as <cache_dir>/extra_<root name>_<split>_e<N>. rows_fp=(rows, fingerprint, name): an explicit
+    frame list (balanced dataset manifest), cached as <cache_dir>/<name>."""
     root, cache_dir = Path(root), Path(cache_dir)
-    if every is None:
+    if rows_fp is not None:
+        rows, fp, name = rows_fp
+        out = cache_dir / name
+        if not rows:
+            raise FileNotFoundError(f"empty frame list for {name}")
+    elif every is None:
         out = cache_dir / split
         rows = load_index(root, split)
         if not rows:

@@ -5,12 +5,18 @@
     python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow         # teacher drives, model predicts
     python -m donkey_seg_drive.live_drivenet --scene mini_monaco --run runs_drive/<run> --laps 2
     python -m donkey_seg_drive.live_drivenet --scene warren --mask sim           # sim's true mask: driving alone
+    python -m donkey_seg_drive.live_drivenet --scene warren --lstm               # speed LSTM: throttle + brake (latest)
+    python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow --lstm  # LSTM vs teacher throttle / brake
 
 Modes
-  drive   the model's steering drives the car. Speed: TEMPORARY constant target `--speed` held by the PI speed
-          controller (control.py) - a deterministic placeholder until the speed LSTM (step 7) exists.
+  drive   the model's steering drives the car. Speed: with --lstm the speed LSTM's throttle and brake (fully
+          learned); without it a constant target `--speed` held by the PI speed controller (control.py, deterministic).
   shadow  generated tracks only: the teacher drives (raceline, no perturbation) and the model predicts on the same
-          frames; the window and the summary compare model vs teacher (steering error, road-state accuracy).
+          frames; the window and the summary compare model vs teacher (steering error, road-state accuracy, and
+          with --lstm throttle / brake / target-speed error).
+
+--lstm [RUN]: the speed LSTM (runs_lstm/<run>, default the latest). Its DriveNet is the one it was trained on
+(--run is only needed to override that, with a warning: the LSTM learned that DriveNet's probabilities).
 
 Window: camera with the model's road mask | panel: predicted road state (banner + probability bars), steering
 (model vs teacher in shadow mode), speed, latency, laps. Keys: ESC quit, R reset, SPACE pause, M mask,
@@ -43,6 +49,7 @@ from .drivenet import FrozenSeg, build_drivenet
 from .geometry import load_calib, to_world
 from .raceline import compute_raceline
 from .scoring import LapScore, centreline_distance
+from .speed_lstm import LstmDriver
 from .session import add_circuit_args, load_circuit, overrides_of
 from .states import STATE_COLOURS, STATES, road_states
 from .teacher import Teacher
@@ -97,6 +104,13 @@ class ModelDriver:
         return steer, p, mask
 
 
+def latest_lstm(out_dir: str) -> Path:
+    runs = sorted(p for p in Path(out_dir).glob("*_lstm_*") if (p / "best.pt").exists())
+    if not runs:
+        raise SystemExit(f"no trained speed LSTM in {out_dir}: run  python -m donkey_seg_drive.train_lstm")
+    return runs[-1]
+
+
 class View:
     def __init__(self, pg, w: int, h: int, scale: int = 4):
         self.pg = pg
@@ -140,7 +154,17 @@ class View:
 
 def run(args, cfg: dict) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    run_dir = Path(args.run) if args.run else latest_run(cfg["drivenet"]["out_dir"])
+    lstm = None
+    if args.lstm:
+        lstm = LstmDriver(latest_lstm(cfg["lstm"]["out_dir"]) if args.lstm == "latest" else Path(args.lstm), device)
+        print(f"speed LSTM {Path(lstm.info['run']).name} (epoch {lstm.info['epoch']}, inputs {lstm.info['inputs']}, "
+              f"window {lstm.window} frames), trained on DriveNet {lstm.drivenet_run.name}")
+    if args.run:
+        run_dir = Path(args.run)
+        if lstm and run_dir.resolve() != lstm.drivenet_run.resolve():
+            print(f"WARNING: DriveNet {run_dir.name} is not the one the LSTM was trained on ({lstm.drivenet_run.name})")
+    else:
+        run_dir = lstm.drivenet_run if lstm else latest_run(cfg["drivenet"]["out_dir"])
     model = ModelDriver(run_dir, args.checkpoint, device, args.mask)
     print(f"DriveNet {run_dir.name} (epoch {model.info['epoch']}, trained on {model.info['input']} masks, stack "
           f"{model.k}) on {device}; mask source now: {'SegNet' if model.seg is not None else 'sim ground truth'}")
@@ -149,7 +173,8 @@ def run(args, cfg: dict) -> dict:
     ctrl = Controller(cfg["control"], calib)
     link = SimLink(sim_cfg, str(Path(sim_cfg["output"]["dir"]) / "_logs"))
     pg = view = None
-    stats = {"frames": 0, "abs_err": 0.0, "state_ok": 0, "cm": np.zeros((len(STATES), len(STATES)), np.int64)}
+    stats = {"frames": 0, "abs_err": 0.0, "state_ok": 0, "cm": np.zeros((len(STATES), len(STATES)), np.int64),
+             "thr_err": 0.0, "brk_err": 0.0, "vt_err": 0.0}
     try:
         link.start()
         if not args.no_view:
@@ -164,8 +189,8 @@ def run(args, cfg: dict) -> dict:
             teacher = Teacher(cfg, calib, track, rl, road_states(track, cfg), False, np.random.default_rng(0))
         score = LapScore(track.width if track else None, cfg["car"]["half_width"], info["length"] if info else None,
                          info.get("nodes") if info else None)
-        print(f"{circuit}: mode {args.mode}" + (f", constant target speed {args.speed} m/s (temporary, until the "
-                                                  f"speed LSTM)" if args.mode == "drive" else ""))
+        speed_src = "speed LSTM" if lstm else f"constant target speed {args.speed} m/s (PI, deterministic)"
+        print(f"{circuit}: mode {args.mode}" + (f", {speed_src}" if args.mode == "drive" else ""))
         discard_until = time.time() + float(sim_cfg["sim"]["discard_s"])
         need_ref, paused, show_mask, slow_since, stop, v_set = True, False, True, None, None, args.speed
         t_wall0 = time.time()
@@ -194,6 +219,8 @@ def run(args, cfg: dict) -> dict:
             if need_ref:
                 model.reset()
                 ctrl.reset()
+                if lstm:
+                    lstm.reset()
                 if teacher:
                     teacher.on_reset(msg)
                 need_ref = False
@@ -201,6 +228,9 @@ def run(args, cfg: dict) -> dict:
             rgb = np.asarray(Image.open(io.BytesIO(base64.b64decode(raw["image"]))).convert("RGB"))
             gt = decode_seg(raw["image_seg"]) if model.seg is None or args.mode == "shadow" else None
             steer_m, probs, mask = model(rgb, v, gt)
+            thr_l = brk_l = vt_l = None
+            if lstm:
+                thr_l, brk_l, vt_l = lstm(probs, v, steer_m)
             steer_t, state_t = None, None
             if teacher:
                 out = teacher.step(msg)
@@ -210,6 +240,13 @@ def run(args, cfg: dict) -> dict:
                 stats["frames"] += 1
                 stats["abs_err"] += abs(steer_m - steer_t)
                 stats["cm"][state_t, int(np.argmax(probs))] += 1
+                if lstm:
+                    stats["thr_err"] += abs(thr_l - out["label"]["throttle"])
+                    stats["brk_err"] += abs(brk_l - out["label"]["brake"])
+                    stats["vt_err"] += abs(vt_l - out["label"]["v_target"])
+            elif lstm:
+                thr, brk = thr_l, brk_l
+                link.control(float(np.clip(steer_m, -1, 1)), thr, brk)
             else:
                 thr, brk = ctrl.speed(v_set, v, 0.05)
                 link.control(float(np.clip(steer_m, -1, 1)), thr, brk)
@@ -237,15 +274,22 @@ def run(args, cfg: dict) -> dict:
                 lines = [(f"circuit  {circuit}  ({args.mode})", (230, 230, 230)),
                          (f"steer    model {steer_m:+.2f}" + (f"  teacher {steer_t:+.2f}" if steer_t is not None else ""),
                           (120, 230, 120)),
-                         (f"speed    {v:5.1f} m/s" + (f"  set {v_set:.0f} (UP/DOWN)" if not teacher else ""),
+                         (f"speed    {v:5.1f} m/s" + (f"  set {v_set:.0f} (UP/DOWN)" if not (teacher or lstm) else ""),
                           (230, 230, 230))]
+                if lstm:
+                    lines += [(f"lstm     thr {thr_l:.2f}  brk {brk_l:.2f}  v_tgt {vt_l:4.1f}", (120, 200, 255))]
+                    if teacher:
+                        lb = out["label"]
+                        lines += [(f"teacher  thr {lb['throttle']:.2f}  brk {lb['brake']:.2f}  v_tgt {lb['v_target']:4.1f}",
+                                   (230, 230, 230))]
                 if teacher:
                     n = max(stats["frames"], 1)
                     lines += [(f"teacher  {STATES[state_t]}", (230, 230, 230)),
                               (f"running  steer MAE {stats['abs_err'] / n:.3f}  state acc "
                                f"{100 * np.trace(stats['cm']) / n:.1f} %", (255, 210, 90))]
                 best = min((l["time_s"] for l in score.laps), default=None)
-                lines += [(f"model    {model.ms:5.1f} ms/frame", (160, 160, 160)),
+                lines += [(f"model    {model.ms:5.1f} ms/frame" + (f"  lstm {lstm.ms:4.1f} ms" if lstm else ""),
+                           (160, 160, 160)),
                           (f"laps     {len(score.laps)}" + (f"  best {best:.2f} s" if best else ""), (120, 230, 120)),
                           (f"resets   {score.resets_total}", (230, 230, 230)),
                           ("PAUSED" if paused else "", (255, 120, 120)),
@@ -266,7 +310,8 @@ def run(args, cfg: dict) -> dict:
             pg.quit()
     res = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "driver": "drivenet", "mode": args.mode, "circuit": circuit,
            "mask": args.mask,
-           "run": str(run_dir), "speed_set": args.speed if args.mode == "drive" else None, "laps": score.laps,
+           "run": str(run_dir), "lstm": lstm.info["run"] if lstm else None,
+           "speed_set": args.speed if args.mode == "drive" and not lstm else None, "laps": score.laps,
            "resets": score.resets_total, "stopped": stop}
     if teacher and stats["frames"]:
         cm = stats["cm"]
@@ -274,8 +319,15 @@ def run(args, cfg: dict) -> dict:
         res["shadow"] = {"frames": stats["frames"], "steer_mae": round(stats["abs_err"] / stats["frames"], 4),
                          "state_acc": round(float(np.trace(cm) / cm.sum()), 4),
                          "state_recall": {STATES[i]: round(float(rec[i]), 3) for i in range(len(STATES)) if cm[i].sum()}}
+        if lstm:
+            n = stats["frames"]
+            res["shadow"].update(throttle_mae=round(stats["thr_err"] / n, 4), brake_mae=round(stats["brk_err"] / n, 4),
+                                 vtarget_mae=round(stats["vt_err"] / n, 3))
         print(f"shadow: {stats['frames']} frames, steering MAE {res['shadow']['steer_mae']:.4f}, state accuracy "
               f"{100 * res['shadow']['state_acc']:.1f} %, recall {res['shadow']['state_recall']}")
+        if lstm:
+            print(f"        LSTM throttle MAE {res['shadow']['throttle_mae']:.4f}, brake MAE "
+                  f"{res['shadow']['brake_mae']:.4f}, target speed MAE {res['shadow']['vtarget_mae']:.2f} m/s")
     if score.laps or res.get("shadow"):
         with open(cfg["results_file"], "a", encoding="utf-8") as f:
             f.write(json.dumps(res) + "\n")
@@ -292,7 +344,9 @@ def main(argv=None) -> None:
     ap.add_argument("--mode", choices=["drive", "shadow"], default="drive")
     ap.add_argument("--mask", choices=["model", "sim"], default="model",
                     help="sim = feed the sim's ground-truth mask instead of SegNet's (diagnosis)")
-    ap.add_argument("--speed", type=float, default=12.0, help="drive mode: constant target speed, m/s (temporary)")
+    ap.add_argument("--lstm", nargs="?", const="latest", help="speed LSTM run (no value: the latest) drives "
+                    "throttle / brake (drive mode) or is compared with the teacher (shadow mode)")
+    ap.add_argument("--speed", type=float, default=12.0, help="drive mode without --lstm: constant target speed, m/s")
     ap.add_argument("--laps", type=int, default=0)
     ap.add_argument("--max-time", type=float, default=0)
     ap.add_argument("--no-view", action="store_true")

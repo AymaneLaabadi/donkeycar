@@ -53,8 +53,15 @@ class Track:
         return Track(nodes, self.width, self.seed, self.source)
 
     @classmethod
-    def from_seed(cls, seed: int, trackgen_ref: str | Path, road_width: float | None = None) -> "Track":
-        r = _trackgen(str(trackgen_ref)).generate(int(seed), road_width)
+    def from_seed(cls, seed: int, trackgen_ref: str | Path, road_width: float | None = None,
+                  overrides: dict | None = None) -> "Track":
+        """`overrides`: gen_track overrides; the layout ones (layout, min_gap, max_gap) shape the track, the look
+        ones are ignored here. Needs the close-segment trackgen_ref for layout overrides."""
+        ov = overrides or {}
+        if road_width is None and ov.get("road_width") is not None:
+            road_width = float(ov["road_width"])
+        kw = {k: ov[k] for k in ("layout", "min_gap", "max_gap", "min_radius") if ov.get(k) is not None}
+        r = _trackgen(str(trackgen_ref)).generate(int(seed), road_width, **kw)
         if r is None:
             raise ValueError(f"trackgen_ref: no layout for seed {seed}")
         return cls(np.asarray(r["nodes"], dtype=np.float64), float(r["width"]), int(seed), "trackgen_ref")

@@ -1,6 +1,7 @@
 """Teacher recordings -> cached arrays -> PyTorch datasets for DriveNet (per frame) and the speed LSTM (sequences).
 
-    python -m donkey_seg_drive.drive_data --split train          # build / refresh cache_drive/train/ (~3 min)
+    python -m donkey_seg_drive.drive_data                        # drivenet.splits -> cache_drive/<a>+<b>/ (~1 min)
+    python -m donkey_seg_drive.drive_data --splits train folded
 
 Cache (`cache_drive/<split>/`, rebuilt when the recordings change):
     images.npy   (N, H, W, 3) uint8   verbatim RGB frames (memory-mapped when training)
@@ -61,17 +62,27 @@ def fingerprint(dirs: list[Path]) -> str:
     return h.hexdigest()[:16]
 
 
-def build_cache(teacher_root: Path, cache_root: Path, force: bool = False, log=print) -> Path:
-    dirs = circuit_dirs(teacher_root)
+def build_cache(teacher_root, cache_root: Path, force: bool = False, log=print, dirs: list | None = None,
+                max_frames: int | None = None) -> Path:
+    """teacher_root: one teacher split dir, or a list of them (e.g. train + folded; circuit ids are seeds, unique).
+    dirs: explicit circuit dirs instead (the driving tracks of a balanced-dataset manifest).
+    max_frames: keep only the first N frames of each recording (equal weight per track, sequences stay contiguous)."""
+    roots = [Path(r) for r in (teacher_root if isinstance(teacher_root, (list, tuple)) else [teacher_root])]
+    dirs = [Path(d) for d in dirs] if dirs is not None else [d for r in roots for d in circuit_dirs(r)]
     if not dirs:
-        raise SystemExit(f"no finished circuits in {teacher_root}")
-    fp = fingerprint(dirs)
+        raise SystemExit(f"no finished circuits in {[str(r) for r in roots]}")
+    names = [d.name for d in dirs]
+    if len(set(names)) != len(names):
+        raise SystemExit("the same circuit id appears in two teacher splits")
+    fp = fingerprint(dirs) + (f":max{max_frames}" if max_frames else "")
     info_p = cache_root / "info.json"
     if not force and info_p.exists() and json.loads(info_p.read_text())["fingerprint"] == fp:
         return cache_root
     rows_all, circuits, surfaces = [], [], []
     for ci, d in enumerate(dirs):
         rows = [json.loads(l) for l in (d / "meta.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        if max_frames:
+            rows = rows[:max_frames]
         circuits.append(d.name)
         for r in rows:
             r["_dir"], r["_ci"] = d, ci
@@ -126,7 +137,7 @@ def build_cache(teacher_root: Path, cache_root: Path, force: bool = False, log=p
     }
     np.savez(tmp / "labels.npz", **lab)
     info = {"fingerprint": fp, "frames": n, "size": [h, w], "circuits": circuits, "surfaces": surfaces,
-            "states": list(STATES), "sequences": int(s_id + 1), "source": str(teacher_root),
+            "states": list(STATES), "sequences": int(s_id + 1), "source": [str(r) for r in roots],
             "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     (tmp / "info.json").write_text(json.dumps(info, indent=1), encoding="utf-8")
     if cache_root.exists():
@@ -237,12 +248,13 @@ class DriveFrames(Dataset):
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="drive.yaml")
-    ap.add_argument("--split", default="train")
+    ap.add_argument("--splits", nargs="+", help="teacher splits (default drivenet.splits)")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
-    root = build_cache(Path(cfg["teacher"]["out_dir"]) / args.split, Path(cfg["drivenet"]["cache_dir"]) / args.split,
-                       args.force)
+    splits = args.splits or cfg["drivenet"]["splits"]
+    root = build_cache([Path(cfg["teacher"]["out_dir"]) / s for s in splits],
+                       Path(cfg["drivenet"]["cache_dir"]) / "+".join(splits), args.force)
     c = DriveCache(root)
     print(f"{root}: {len(c)} frames, {len(c.info['circuits'])} circuits, {c.info['sequences']} sequences; "
           f"state counts {np.bincount(c.lab['state'], minlength=len(STATES)).tolist()}")

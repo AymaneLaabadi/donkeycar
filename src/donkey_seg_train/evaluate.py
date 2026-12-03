@@ -46,7 +46,7 @@ def predict(model, dataset, batch_size: int = 64, threshold: float = 0.5) -> dic
     """Per-frame pixel counts tp/fp/fn/tn (ignored pixels excluded) for a dataset built with return_meta=True."""
     device = next(model.parameters()).device
     logit_thr = float(np.log(threshold / (1 - threshold)))       # sigmoid(x) > t  <=>  x > logit(t)
-    out = {k: [] for k in ("tp", "fp", "fn", "tn", "circuit_id", "seen_in_train", "surface", "scene")}
+    out = {k: [] for k in ("tp", "fp", "fn", "tn", "circuit_id", "seen_in_train", "surface", "scene", "cell")}
     for img, mask, meta in DataLoader(dataset, batch_size=batch_size, num_workers=0):
         pred = model(img.to(device))[:, 0] > logit_thr
         mask = mask.to(device)
@@ -55,9 +55,10 @@ def predict(model, dataset, batch_size: int = 64, threshold: float = 0.5) -> dic
             out[k].append(v.sum((1, 2)).cpu().numpy())
         out["circuit_id"] += list(meta["circuit_id"])
         out["seen_in_train"].append(meta["seen_in_train"].numpy())
-        for k in ("surface", "scene"):            # "" in caches built before these fields existed
+        for k in ("surface", "scene", "cell"):    # "" in caches built before these fields existed
             out[k] += list(meta[k]) if k in meta else [""] * len(img)
-    res = {k: np.array(v) if k in ("circuit_id", "surface", "scene") else np.concatenate(v) for k, v in out.items()}
+    res = {k: np.array(v) if k in ("circuit_id", "surface", "scene", "cell") else np.concatenate(v)
+           for k, v in out.items()}
     denom = res["tp"] + res["fp"] + res["fn"]
     res["iou"] = np.where(denom > 0, res["tp"] / np.maximum(denom, 1), 1.0)   # no road and none predicted = perfect
     return res
@@ -99,12 +100,13 @@ def report(model, datasets: dict, splits=("val", "test", "eval"), log=print) -> 
             continue
         res = predict(model, datasets[split])
         out[split] = {"all": metrics(res)}
-        key = "scene" if split == "eval" else "surface"
-        if (res[key] != "").any():
-            out[split][f"by_{key}"] = per_group(res, key)
+        keys = ["scene"] if split == "eval" else ["surface", "cell"]   # cell: balanced-dataset scenario
         log(f"\n{split:5s} {_fmt(out[split]['all'])}")
-        for v, m in out[split].get(f"by_{key}", {}).items():
-            log(f"   {key} {v or '?':18s} {_fmt(m)}")
+        for key in keys:
+            if (res[key] != "").any():
+                out[split][f"by_{key}"] = per_group(res, key)
+            for v, m in out[split].get(f"by_{key}", {}).items():
+                log(f"   {key:7s} {v or '?':18s} {_fmt(m)}")
     return out
 
 

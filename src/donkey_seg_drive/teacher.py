@@ -51,7 +51,7 @@ from donkey_seg_datagen.config import load_config as load_sim_config
 from donkey_seg_datagen.io_utils import atomic_write_bytes, atomic_write_json
 from donkey_seg_datagen.masks import EXT, decode_seg
 from donkey_seg_datagen.simlink import SimDisconnected, SimLink, SimSetupError
-from donkey_seg_datagen.tracks import look
+from donkey_seg_datagen.tracks import layout_of, look
 
 from .config import load_config
 from .control import Controller
@@ -153,7 +153,12 @@ class Teacher:
         self.w_left = 0.0           # wander: metres left before the target is redrawn
 
     def on_reset(self, msg: dict) -> None:
+        """reset_car / gen_track put the car on node 0: the raceline / centreline searches start there (a global
+        nearest-point search could snap to a neighbouring segment on close-segment tracks)."""
         self.reset_state()
+        p0 = self.track.nodes[0]
+        self.i_rl = int(np.argmin(np.sum((self.rl.xy - p0) ** 2, axis=1)))
+        self.i_cs = 0
         t = self.track.nodes[1] - self.track.nodes[0]
         self.heading.reset(math.atan2(t[1], t[0]), float(msg["yaw"]), (msg["pos_x"], msg["pos_z"]))
 
@@ -243,7 +248,9 @@ class Teacher:
 
         # geometry for labels / safety
         lab, self.i_cs = self.rs.label_at(pos[0], pos[1], self.i_cs)
-        cd = centreline_distance(self.track.nodes, pos[0], pos[1])
+        # distance to THIS segment's centreline (local sample found from the previous one), not to the nearest
+        # part of the track: on close-segment tracks those differ
+        cd = float(np.hypot(*(pos - self.rs.xy[self.i_cs])))
         margin = self.half_w - cd - self.car_half
         to_rl = pos - self.rl.xy[i]
         rl_left = np.array([-math.sin(self.rl.heading[i]), math.cos(self.rl.heading[i])])
@@ -354,7 +361,7 @@ def drive_circuit(link: SimLink, sim_cfg: dict, cfg: dict, calib: dict, seed: in
     circuit, info = load_circuit(link, sim_cfg, None, seed, overrides)
     track = Track.from_track_info(info)
     try:
-        off = Track.from_seed(seed, cfg["trackgen_ref"], overrides.get("road_width"))
+        off = Track.from_seed(seed, cfg["trackgen_ref"], overrides=overrides)
         err = float(np.abs(off.to_world(track.nodes[0]).nodes - track.nodes).max()) if off.n == track.n else float("inf")
         if err > 0.05:
             log(f"  WARNING: offline nodes differ from the sim's by {err:.3f} m (using the sim's)")
@@ -364,6 +371,16 @@ def drive_circuit(link: SimLink, sim_cfg: dict, cfg: dict, calib: dict, seed: in
     rs = road_states(track, cfg)
     log(f"{circuit}: {info['surface_variant']}, width {track.width:.1f} m, {track.length():.0f} m, "
         f"raceline estimate {rl.lap_time:.2f} s{f', {rl.infeasible} infeasible samples' if rl.infeasible else ''}")
+    if writer_root is not None and rl.infeasible > tc["max_infeasible"]:
+        # corners tighter than the car's full lock: the teacher would only record reset loops. Marked, so a
+        # rerun of --split does not retry it (drop teacher.max_infeasible to change the verdict: delete SKIPPED.json)
+        log(f"  {circuit}: SKIPPED, {rl.infeasible} raceline samples tighter than full lock "
+            f"(> teacher.max_infeasible {tc['max_infeasible']})")
+        atomic_write_json(writer_root / circuit / "SKIPPED.json", {
+            "reason": "infeasible", "infeasible": rl.infeasible, "min_radius_m": round(1.0 / max(float(np.abs(
+                rl.kappa).max()), 1e-6), 2), "width": track.width, "overrides": overrides, "layout": layout_of(info),
+            "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+        return {"circuit": circuit, "stopped": "infeasible", "frames": 0}
     teacher = Teacher(cfg, calib, track, rl, rs, perturb or wander is not None, rng, wander)
     off_road_m = (wander["out_m"][1] + wander["reset_extra_m"]) if wander else tc["off_road_m"]
     n_seen = 0
@@ -414,6 +431,7 @@ def drive_circuit(link: SimLink, sim_cfg: dict, cfg: dict, calib: dict, seed: in
             if writer is not None and record:
                 tel = {k: v for k, v in msg.items() if k not in DROP_KEYS}
                 row = {"split": split, "circuit_id": circuit, "seed": seed, "track": look(info),
+                       "track_layout": layout_of(info),
                        "episode": episode, "step": step_i, "telemetry_seq": seq, "sim_time": msg.get("time"),
                        "wall_time": now, "label": out["label"], "exec": out["exec"], "perturb": out["perturb"],
                        "teacher": {**out["teacher"], "lap": len(score.laps)}, "telemetry": tel,
@@ -547,12 +565,13 @@ def main(argv=None) -> None:
             prev = json.loads((root / "manifest.json").read_text(encoding="utf-8")).get("mode", "drive")
             if prev != mode:
                 raise SystemExit(f"{root} holds {prev}-mode recordings; this run is {mode} mode (use another split)")
-        done = {p.name for p in root.iterdir() if p.is_dir() and (p / "summary.json").exists()} if root.exists() else set()
+        done = {p.name for p in root.iterdir() if p.is_dir() and ((p / "summary.json").exists()
+                                                                  or (p / "SKIPPED.json").exists())} if root.exists() else set()
         todo = []
         for c in plan:
             if f"gen_s{c['seed']}" in done:
                 continue
-            f_ = args.frames or (int(c["frames"]) if wander else int(cfg["teacher"]["frames_per_circuit"]))
+            f_ = args.frames or int(c["frames"])          # the plan's frames per circuit (both modes)
             todo.append((int(c["seed"]), dict(c.get("overrides") or {}), f_, int(c["frame_step"]) if wander else 1))
         print(f"split {args.split} ({mode} mode): {len(done)} circuits done, {len(todo)} to record -> {root}")
         if not todo:

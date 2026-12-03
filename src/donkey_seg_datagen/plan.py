@@ -47,13 +47,19 @@ def draw_plan(cfg: dict, split: str) -> dict:
         values = list(STRATIFY_VALUES[key])
         rng.shuffle(values)
         cycles[key] = values
+    fixed = dict(s.get("overrides") or {})       # split-wide overrides; a list = round-robin in its own order
     circuits = []
     for k, seed in enumerate(seeds):
         overrides = {key: vals[k % len(vals)] for key, vals in cycles.items()}
+        for key, v in fixed.items():
+            overrides[key] = v[k % len(v)] if isinstance(v, list) else v
         circuits.append({"index": k, "type": "generated", "id": f"gen_s{seed}", "seed": seed,
                          "scene": cfg["generated_scene"], "overrides": overrides, **common})
-    return {"split": split, "kind": "generated", "plan_seed": int(s["plan_seed"]), "seed_range": [lo, hi],
-            "stratify": stratify, "eval_scenes": list(cfg["eval_scenes"]), "circuits": circuits}
+    out = {"split": split, "kind": "generated", "plan_seed": int(s["plan_seed"]), "seed_range": [lo, hi],
+           "stratify": stratify, "eval_scenes": list(cfg["eval_scenes"]), "circuits": circuits}
+    if fixed:                                   # only then: existing plans compare equal to a redraw
+        out["overrides"] = fixed
+    return out
 
 
 def load_or_create_plan(cfg: dict, split: str) -> dict:

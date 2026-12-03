@@ -31,6 +31,10 @@ DEFAULTS: dict = {
         # summary.json}, no plan.json), e.g. {root: teacher_data, split: wander, every: 1}. `every`: keep every
         # N-th frame. Frames of the val circuits are always dropped (no leakage); val / test / eval are unchanged.
         "extra_train": [],
+        # Balanced dataset manifest (python -m donkey_seg_datagen.balanced -> datasets/<name>/manifest.json). When set,
+        # train = its train frames, val = its val frames (by track, every cell / surface equal); val_circuits and
+        # extra_train are then ignored. test / eval (the 4 existing scenes) are unchanged.
+        "manifest": None,
     },
     "train": {
         "epochs": 30,
@@ -89,5 +93,8 @@ def load_config(path: str | Path | None = "train.yaml") -> dict:
         extra.append({"root": str(p if p.is_absolute() else (base_dir / p).resolve()), "split": str(e["split"]),
                       "every": int(e.get("every", 1))})
     cfg["data"]["extra_train"] = extra
+    if cfg["data"]["manifest"]:
+        p = Path(cfg["data"]["manifest"])
+        cfg["data"]["manifest"] = str(p if p.is_absolute() else (base_dir / p).resolve())
     AugmentConfig.from_dict(cfg["augment"])  # validate early, not inside a worker
     return cfg

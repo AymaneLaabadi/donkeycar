@@ -1,0 +1,803 @@
+% =====================================================================================================
+%  Interim project report: segmentation-bottlenecked, teacher-supervised driver for the DonkeyCar sim.
+%  Build:  pdflatex report && pdflatex report      (figures are read from docs/figures/)
+% =====================================================================================================
+\documentclass[10pt,a4paper,twocolumn]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=1.8cm,columnsep=0.65cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\graphicspath{{figures/}}
+\setlength{\parskip}{0.2em}
+\setlength{\emergencystretch}{1.5em}   % narrow columns + \texttt names: avoid overfull lines
+\captionsetup{font=small,labelfont=bf}
+
+% "Rationale" paragraphs: the intuition behind each design decision
+\newcommand{\why}[1]{\par\noindent\textit{Rationale.}~#1\par}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\scene}[1]{\textsf{#1}}
+
+\title{\textbf{Segmentation as a Bottleneck for Learned Racing:}\\[2pt]
+       \large A Teacher-Supervised Driver for the DonkeyCar Simulator\\[4pt]
+       \normalsize Interim report (work in progress)}
+\author{Aymane Laabadi}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% -----------------------------------------------------------------------------------------------------
+\begin{abstract}
+\noindent
+End-to-end behaviour cloning, the default approach for small autonomous racing cars such as the DonkeyCar,
+couples two very different problems in one network: \emph{where} the drivable road is, and \emph{how} to drive on
+it. Trained on a handful of tracks, such a network learns the appearance of those tracks and fails as soon as the
+floor, the lighting or the line colour changes. We study a modular alternative in which a binary road mask is a strict
+information bottleneck between perception and control. A segmentation network (SegNet) is trained on pixel-exact
+masks rendered by a modified simulator. A small driving network (DriveNet) maps the mask to a steering angle and a
+discrete \emph{road state} (straight, corner classes, chicane, corner exit). A recurrent network (speed LSTM) turns the
+sequence of road states into throttle and brake. The driving labels come from a privileged \emph{teacher}: a
+minimum-curvature raceline planned on the known geometry of procedurally generated tracks, executed with a calibrated
+vehicle model and DART-style perturbations so that the data contains recoveries. All training data come from
+generated tracks; four hand-built simulator scenes are held out for testing. This report describes the simulator
+extensions, the successive design decisions and the intuition behind them, the failure analyses that drove each
+iteration, and the preliminary results. In the first closed-loop tests the learned steering completes laps on two unseen
+scenes. These tests also show that segmentation on unseen scenes is the bottleneck, which motivated the balanced
+dataset now being recorded.
+\end{abstract}
+
+% =====================================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+The DonkeyCar platform~\cite{donkeycar} and its Unity simulator~\cite{sdsandbox} are a popular testbed for learning-based
+autonomous racing. The standard recipe is behaviour cloning~\cite{pomerleau1989alvinn,bojarski2016end}: a human drives a
+few laps, and a convolutional network regresses steering and throttle from the camera image. This recipe has three
+well-known weaknesses. (i)~\emph{Appearance overfitting}: with few tracks, the network can rely on texture, colour
+and background cues that are specific to those tracks~\cite{geirhos2020shortcut}. (ii)~\emph{Covariate shift}: human
+demonstrations contain almost no recoveries, so small errors at test time lead to states that were never
+seen~\cite{ross2011dagger}. (iii)~\emph{Opacity}: when the car leaves the track, nothing tells whether perception or
+control failed.
+
+Our working hypothesis is that these problems become tractable once the policy is split at a
+\emph{mid-level representation}~\cite{muller2018driving,sax2018midlevel}: a binary drivable-road mask. A mask has three
+properties that RGB lacks. It can be \emph{supervised exactly} in simulation. It is \emph{invariant by construction} to
+surface, lighting and scenery, so the driving policy cannot overfit to them. And it is \emph{inspectable}: one can always
+tell whether a failure is a perception or a control error. The driving policy itself is learned from a privileged
+expert~\cite{chen2019lbc} that knows the full track geometry, instead of from human demonstrations, on an unlimited
+supply of procedurally generated tracks.
+
+\paragraph{Contributions (so far).}
+\begin{enumerate}\itemsep0pt
+  \item Simulator extensions (\cref{sec:sim}): a pixel-aligned segmentation camera, a seeded procedural circuit
+        generator with randomised appearance, opt-in generators for close road segments and a minimum turning
+        radius, and exact labels for four hand-built scenes used only for evaluation.
+  \item A segmentation pipeline whose augmentation was designed against specific, diagnosed failure modes
+        (\cref{sec:seg}).
+  \item A geometric baseline driver that plans on the mask (\cref{sec:geom}). Its limits motivate the learned driver.
+  \item A privileged teacher: calibrated vehicle model, minimum-curvature raceline, interpretable road-state labels,
+        perturbation-based recovery data and an off-road ``wander'' mode for segmentation data (\cref{sec:teacher}).
+  \item A small learned driver: DriveNet for steering and road state, and a speed LSTM for throttle and brake
+        (\cref{sec:learned}). It is trained on a balanced, track-split dataset (\cref{sec:dataset}).
+\end{enumerate}
+
+\paragraph{Status.} This is an interim report. The balanced dataset (\cref{sec:dataset}) is being recorded. Final
+segmentation, DriveNet and LSTM numbers will be reported once they are retrained on it. The results below come from
+earlier models and are marked as preliminary.\footnote{All lengths and speeds are in Unity world units, written m and
+m/s. The simulated car is 1.55\,m wide and reaches 42.7\,m/s, so the scale is that of a full-size vehicle, not of the
+1:16 physical car.}
+
+% =====================================================================================================
+\section{Related work}
+\label{sec:related}
+
+\textbf{Learning to drive from images.} ALVINN~\cite{pomerleau1989alvinn} and PilotNet~\cite{bojarski2016end} map pixels
+directly to steering. Conditional imitation learning~\cite{codevilla2018cil} adds high-level commands. DAgger~\cite{ross2011dagger}
+and DART~\cite{laskey2017dart} address covariate shift: DAgger queries the expert on states visited by the learner, and
+DART injects noise into the expert's \emph{executed} actions while keeping the clean actions as labels. We use the
+latter, because it needs no interactive expert at training time. \emph{Learning by cheating}~\cite{chen2019lbc} first
+trains a privileged agent that sees ground-truth state, then distils it into a vision-based one. Our raceline teacher
+plays the privileged role.
+
+\textbf{Intermediate representations.} DeepDriving~\cite{chen2015deepdriving} predicts \emph{affordances} (distances,
+angles) instead of actions. M\"uller~et~al.~\cite{muller2018driving} showed that a segmentation-based abstraction lets
+a driving policy transfer from simulation to a real car. Sax~et~al.~\cite{sax2018midlevel} found that mid-level visual
+representations improve generalisation and sample efficiency. Our road-state classes are a discrete,
+racing-specific affordance predicted from the mask.
+
+\textbf{Racing lines and control.} The minimum-curvature raceline posed as a quadratic program~\cite{heilmeier2020minimum}
+and the forward--backward speed profile under a friction limit~\cite{kapania2016sequential} are standard in
+autonomous racing. Howe~et~al.~\cite{howe2022edge} build a local-perception MPC driver for the Learn-to-Race
+environment~\cite{herman2021l2r}. Our geometric baseline follows their local pipeline. \textbf{Sim-to-real and
+randomisation.} Domain randomisation~\cite{tobin2017domain} trains on randomised appearance so that the real world
+looks like one more variation. Our track generator and augmentation pipeline apply this idea to road segmentation.
+
+% =====================================================================================================
+\section{Simulation platform: the sdsandbox fork}
+\label{sec:sim}
+
+We forked the DonkeyCar simulator (\code{sdsandbox}, Unity)~\cite{sdsandbox} and added the following, all exposed
+through the existing TCP/JSON protocol and documented in the fork (\code{docs/SEGMENTATION.md}).
+
+\textbf{Pixel-exact segmentation camera.} A second camera copies the RGB camera's pose, field of view and exact
+projection matrix. It renders the scene with a \emph{replacement shader} that writes a per-object class id (0 =
+background, 1 = drivable road) with no lighting, fog or anti-aliasing. Alpha-cutout foliage keeps its alpha test, so
+occlusion in the mask matches occlusion in RGB. Both images are rendered back to back in the same telemetry call, so
+mask and image always show the same instant, even in asynchronous mode. The RGB path is unchanged, so models trained
+on the RGB stream see exactly what a stock simulator sends. The labelling rule is uniform: road spans from the outer
+edge of one boundary line to the outer edge of the other, lines included.
+
+\textbf{Procedural circuits (\code{gen\_track}).} A seeded generator (SplitMix64; same seed $\Rightarrow$ same track)
+builds closed circuits like real ones (\cref{fig:sim}a). It takes the convex hull of 6--16 random points, adds
+``notches'' that create hairpins and chicanes, and rounds every corner with its own radius (log-uniform, 4--40\,m).
+The result is true straights joined by constant-radius arcs. Road width is 3.5--13.5\,m, covering the measured
+widths of the real scenes, and length is 80--500\,m. Hard rules reject candidates whose mesh would fold or whose
+non-adjacent centreline parts come closer than the road width plus 3\,m. The appearance is drawn independently and uniformly: five
+surface families (asphalt, concrete, dirt, sand, carpet) with 16 variants, six edge-line colours, an optional solid or
+dashed centre line, and the ground. On \emph{carpet} tracks the whole floor is the same carpet and only the tape lines
+are drawn, like a taped indoor track. A Python twin of the generator (\code{trackgen\_ref.py}) reproduces the sim's
+nodes to $10^{-12}$\,m, so track geometry is known offline. The teacher (\cref{sec:teacher}) depends on this.
+
+\textbf{Close segments and minimum radius (opt-in).} The 3\,m clearance rule meant that the generator never produced
+the parallel or out-and-back segments a few decimetres apart that appear in taped tracks such as
+\scene{roboracingleague\_1}. A \code{folded} layout adds them (pinched loops, out-and-back hairpins, serpentines,
+``keyhole'' turns), with a guaranteed minimum edge gap \code{min\_gap} $\in[0.3,3]$\,m. A \code{min\_radius} override
+removes corners tighter than the car can physically drive: full lock gives a radius of about 5.9\,m, and we use
+6.5\,m. Both overrides are opt-in. Without them every previously recorded seed gives the same track (verified by
+hash).
+
+\textbf{Labelled evaluation scenes.} Four hand-built scenes (\scene{mini\_monaco}, \scene{warren},
+\scene{circuit\_launch}, \scene{roboracingleague\_1}) are labelled at load time by name-based rules. On the two indoor
+tracks the track is only painted into a floor texture, so these use \emph{label textures} in the floor's UV space,
+which makes the mask edge coincide with the painted tape edge.
+
+\why{Exact labels at zero cost remove annotation noise from the segmentation problem. Procedural generation gives an
+unlimited, controllable supply of tracks, and with it of the ``variations'' that domain randomisation
+needs~\cite{tobin2017domain}. Each later generator feature (folded layouts, minimum radius, wide roads) was added in
+response to a diagnosed failure, not in advance.}
+
+\begin{figure*}[t]
+  \centering
+  \begin{subfigure}[b]{0.66\textwidth}
+    \includegraphics[width=\linewidth]{sim_track_layouts.png}
+    \caption{Generated circuits (seeded layouts; red = start line).}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.29\textwidth}
+    \includegraphics[width=\linewidth]{sim_rgb_mask_overlay.png}
+    \caption{RGB, mask, overlay.}
+  \end{subfigure}
+  \caption{Simulator extensions. (a)~Procedural circuits with straights, hairpins and chicanes of varied width.
+           (b)~The segmentation camera: two generated tracks and two labelled evaluation scenes
+           (\scene{circuit\_launch}, \scene{roboracingleague\_1}).}
+  \label{fig:sim}
+\end{figure*}
+
+% =====================================================================================================
+\section{Problem formulation and design principles}
+\label{sec:formulation}
+
+At every telemetry step $t$ (20\,Hz) the car receives an RGB image $o_t\in[0,1]^{3\times120\times160}$ and its speed
+$v_t$ (wheel odometry). It must output a steering command $\delta_t\in[-1,1]$, a throttle $\tau_t\in[0,1]$ and a brake
+$b_t\in[0,1]$. We factorise the policy as
+\begin{equation}
+  \begin{aligned}
+  m_t &= \sigma\!\big(f_{\text{seg}}(o_t)\big),\qquad
+  (\delta_t,\;\pi_t) = f_{\text{drive}}(m_t, v_t),\\
+  (\tau_t, b_t) &= f_{\text{speed}}\big(\pi_{t-T+1:t},\, v_{t-T+1:t}\big),
+  \end{aligned}
+  \label{eq:factorisation}
+\end{equation}
+where $m_t\in[0,1]^{120\times160}$ is the road probability and $\pi_t\in\Delta^5$ is a distribution over six road states
+(\cref{fig:pipeline}). The following principles guided every decision. When a principle was relaxed, we say so.
+
+\begin{itemize}\itemsep0pt
+  \item[\textbf{P1}] \textbf{Mask bottleneck.} $f_{\text{seg}}$ is trained first and then \emph{frozen}. The driving
+        networks see only its output, so appearance cannot leak into control. A failure is either a mask error,
+        visible in an overlay, or a driving error.
+  \item[\textbf{P2}] \textbf{Strict generalisation protocol.} Driving data come only from generated tracks. The
+        hand-built scenes are a test set. Every train/validation split is \emph{by track}: consecutive frames are
+        near-duplicates, so a random frame split would measure memorisation.
+  \item[\textbf{P3}] \textbf{Learned inference.} At inference time nothing is hand-coded. Every deterministic
+        component that remains is listed and justified (\cref{sec:discussion}). Determinism is allowed at training
+        time (the teacher).
+  \item[\textbf{P4}] \textbf{Small models.} The car's onboard computer is small, and a small model that generalises is
+        stronger evidence for the representation than a large one.
+  \item[\textbf{P5}] \textbf{Interpretable intermediate outputs.} The road state is a human-readable explanation of
+        why the car accelerates or brakes.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tikzpicture}[node distance=4mm and 6mm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, minimum height=10mm, inner sep=3pt},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  darr/.style={-{Stealth[length=2mm]}, thick, dashed, red!60!black}]
+  \node[box, fill=gray!10]                          (rgb)   {RGB $o_t$\\$160\times120$};
+  \node[box, fill=blue!10, right=of rgb]            (seg)   {SegNet\\(U-Net, frozen)};
+  \node[box, fill=gray!10, right=of seg]            (mask)  {road prob.\\$m_t$};
+  \node[box, fill=green!10, right=of mask]          (dn)    {DriveNet\\5 conv + 2 FC\\$\sim$1\,M params};
+  \node[box, fill=gray!10, right=of dn, yshift=7mm] (steer) {steering $\delta_t$};
+  \node[box, fill=gray!10, right=of dn, yshift=-7mm](state) {road-state\\probs.\ $\pi_t$};
+  \node[box, fill=orange!12, right=of state]        (lstm)  {speed LSTM\\5\,s window\\$\sim$25\,k params};
+  \node[box, fill=gray!10, right=of lstm]           (tb)    {throttle $\tau_t$\\brake $b_t$};
+  \node[box, above=8mm of dn]                       (v)     {speed $v_t$};
+  \node[box, dashed, fill=red!5, below=11mm of dn, xshift=-14mm] (teach)
+        {\textbf{Teacher} (training only): raceline on known geometry,\\road-state labels, clean commands};
+  \draw[arr] (rgb) -- (seg);  \draw[arr] (seg) -- (mask); \draw[arr] (mask) -- (dn);
+  \draw[arr] (dn.east) -- ++(2mm,0) |- (steer.west);
+  \draw[arr] (dn.east) -- ++(2mm,0) |- (state.west);
+  \draw[arr] (state) -- (lstm); \draw[arr] (lstm) -- (tb);
+  \draw[arr] (v) -- (dn);     \draw[arr] (v) -| (lstm);
+  \draw[darr] (teach.north -| dn.south) -- node[right, font=\scriptsize]{$\delta^\star, c^\star$} (dn.south);
+  \draw[darr] (teach.east) -| node[pos=0.75, right, font=\scriptsize]{$\tau^\star, b^\star$} (lstm.south);
+\end{tikzpicture}}
+\caption{The learned driver (\cref{eq:factorisation}). Solid arrows: inference. Dashed arrows: supervision from the
+privileged teacher, used at training time only. The road mask is the only path from pixels to control.}
+\label{fig:pipeline}
+\end{figure*}
+
+% =====================================================================================================
+\section{Road segmentation}
+\label{sec:seg}
+
+\textbf{Data.} The first dataset was recorded by hand: 40 generated circuits $\times$ 300 frames, stratified over the five
+surface families, plus 10 unseen generated test circuits and 250 frames from each of the four evaluation scenes.
+Frames are kept only while the car is moving and not colliding. Five circuits, one per surface, are held out for
+validation.
+
+\textbf{Models and training.} We compare a plain U-Net~\cite{ronneberger2015unet} (\code{SmallUNet}, trained from
+scratch, width 8--16) with a U-Net whose encoder is an ImageNet-pretrained ResNet-34~\cite{he2016resnet,smp}. The
+pretrained encoder uses a $10\times$ lower learning rate, so that gradients from the randomly initialised decoder do not
+destroy its features early on. The loss is $\tfrac12\,\mathrm{BCE} + \tfrac12\,(1-\mathrm{Dice})$~\cite{milletari2016vnet}
+over valid pixels. Pixels that the geometric augmentation pulls in from outside the frame are marked \emph{ignore},
+because we do not know what lies there. We use AdamW~\cite{loshchilov2019adamw}, linear warm-up and cosine
+decay~\cite{loshchilov2017sgdr}, and keep the checkpoint with the best validation IoU.
+
+\textbf{Augmentation as targeted randomisation.} Every augmentation targets a specific shortcut or a specific
+train/test difference (\cref{fig:augment}):
+\begin{itemize}\itemsep0pt
+  \item \emph{Mild geometry} (flip, $\pm5\%$ shift, $\pm5^\circ$ rotation, scale $0.9$--$1.1$) on image and mask.
+        Bilinear interpolation for the image and nearest for the mask, so labels are never interpolated.
+  \item \emph{Strong appearance} on the image only: brightness, contrast, gamma, hue, saturation, rare grey/channel
+        shuffle, shadows and highlights, blur, sensor noise and cutout~\cite{devries2017cutout}. The colour block is
+        applied \emph{after} textures and shadows, so that they share the frame's colour cast. Otherwise the
+        different colour statistics would themselves reveal the class.
+  \item \emph{Background textures} blended into background pixels with a feathered edge. These are \emph{never applied
+        to carpet tracks}: there, road and floor are the same carpet and only the tape separates them, so
+        ``textured $\Rightarrow$ not road'' would be a free shortcut on exactly the hardest look.
+  \item \emph{Procedural clutter}: roof, walls along the horizon and small, distant props, each with a random colour
+        and texture. A \emph{ground texture} is laid over road \emph{and} floor alike, so texture carries no class
+        information. This step comes from the failure analysis below.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{seg_augment_preview.png}
+  \caption{Augmentation preview. Column 1: raw generated frames. Columns 2--6: random draws (clutter with
+           roof/walls/props, ground texture, background texture, shadows, colour, geometry; red = ignored pixels;
+           green contour = road label).}
+  \label{fig:augment}
+\end{figure}
+
+\subsection{Failure analysis and iterations}
+\label{sec:seg-iter}
+
+The segmentation story is a series of diagnosed failures. Each one produced a change in the data rather than in the
+model.
+
+\textbf{(1) In-distribution accuracy is not the problem.} The ResNet-34 U-Net reached a validation IoU of about 0.99 on
+held-out generated circuits. On the unseen scenes it scored 0.887 on \scene{warren} and only 0.735 on
+\scene{roboracingleague\_1}. Closed-loop tests (\cref{sec:geom,sec:learned}) confirmed that the masks, not the
+drivers, were the limiting factor. \emph{Diagnosis:} every training frame was taken \emph{on} the road and looking
+\emph{along} it, while a car that drifts, or simply turns in a hairpin, sees the track from the side or from outside.
+\emph{Fix:} \emph{wander-mode} teacher data (\cref{sec:wander}), recorded from views off the road and looking across or
+away from the track.
+
+\textbf{(2) Two scene-specific errors} remained (\cref{fig:failures}, left). On \scene{circuit\_launch}, false road
+appeared \emph{above the horizon}: generated scenes have empty surroundings, so the model had never seen a wall, a roof
+or furniture. On \scene{roboracingleague\_1}, the floor \emph{between} two close, parallel track segments was labelled
+road, because the generator had never produced such segments (3\,m clearance rule). Fixes: procedural clutter (above)
+and the \code{folded} generator layout (\cref{sec:sim}).
+
+\textbf{(3) A fix can introduce a new failure.} The first version of the clutter augmentation pasted large grey props
+near the camera. These look like floor, and the model learned ``grey textured surface $\Rightarrow$ background''. Road
+\emph{recall} collapsed on full-floor views of the indoor tracks (\cref{fig:failures}, right). Version~2 keeps props small
+and in the far part of the image, and adds the shared ground texture. For the same reason, after wander data taught
+``plain floor $\Rightarrow$ background'', recall on the very wide \scene{circuit\_launch} track ($\approx$13\,m) dropped.
+We therefore added a \emph{wide-road} track type (18--28\,m), in which plain floor with no line in sight \emph{is} road.
+
+\why{When validation IoU is saturated and test IoU is not, the gap is a coverage problem. We look at the
+worst-scoring frames, name the missing situation, and generate it, instead of adding model capacity. Each new data
+source can create a new shortcut, so each one is paired with a counter-example.}
+
+\begin{figure*}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\textwidth}
+    \includegraphics[width=\linewidth,trim=0 0 0 25,clip]{seg_two_problems.png}
+    \caption{Before clutter / close segments.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.49\textwidth}
+    \includegraphics[width=\linewidth,trim=0 0 0 25,clip]{seg_clutter_recall_loss.png}
+    \caption{Clutter v1: recall loss (``old'' vs ``clutter'').}
+  \end{subfigure}
+  \caption{Failure analysis on the indoor scenes (green: correct road; red: false road; blue: missed road).
+           (a)~False road between close segments (\scene{roboracingleague\_1}) and above the horizon
+           (\scene{circuit\_launch}). (b)~Large near props in the first clutter augmentation taught
+           ``textured grey = background'' and erased the floor-coloured road.}
+  \label{fig:failures}
+\end{figure*}
+
+% =====================================================================================================
+\section{A first, geometric driver}
+\label{sec:geom}
+
+Before learning a policy, we built a classical driver on the mask, following the local-perception pipeline of
+Howe~et~al.~\cite{howe2022edge}. This tests whether the mask carries enough information to race and gives a baseline.
+Using a calibrated flat-ground camera model (\cref{sec:calib}), the cleaned mask (morphological open/close) is projected
+to a bird's-eye view up to 18\,m. The corridor of road \emph{connected to the car} is traced and its edges are fitted
+robustly. A minimum-curvature path is solved inside the corridor minus a safety margin, as a small box-constrained QP
+(FISTA, about 1\,ms). The speed profile is limited by grip, by the steering reach of the understeering car, and by a
+braking pass from the end of the \emph{visible} corridor, so that the car never out-drives its view. Pure pursuit with
+latency compensation tracks the path. The measured frame-to-command latency is 27.5\,ms (15.6\,ms for the network).
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{Geometric driver, best flying lap (2 laps per track, aggression 1.0). ``Sim'' uses the simulator's
+ground-truth mask (no resets on any track); ``model'' uses a ResNet-34 U-Net trained on the first, manually
+recorded dataset. ``Fail'': no lap completed in the time limit (3--9 resets). $^\dagger$Tightest radius 4.7\,m.}
+\label{tab:geom}
+\begin{tabular}{lccc}
+\toprule
+Track & Width / length & Sim mask & Model mask \\
+\midrule
+gen 700001 & 11.5\,m / 265\,m & 11.3\,s & -- \\
+gen 700002 & 11.8\,m / 205\,m & 8.7\,s  & -- \\
+gen 700003$^\dagger$ & 6.0\,m / 179\,m & 11.5\,s & -- \\
+\scene{mini\_monaco} & -- & 26.7\,s & 24.9\,s \\
+\scene{warren}       & -- & 17.2\,s & 19.1\,s \\
+\scene{circuit\_launch} & -- & 23.2\,s & fail \\
+\scene{roboracingleague\_1} & -- & 43.5\,s & fail \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Findings} (\cref{tab:geom}). With perfect masks the driver completes laps on all tracks with no resets. It is also
+robust to synthetic mask noise: on the three generated tracks, with noise levels 0.3 and 0.6 it still completes every
+lap without a reset, and the mean best lap grows from 10.4\,s to 11.9\,s and 12.9\,s. With learned masks it fails on the two taped indoor tracks.
+The privileged raceline of \cref{sec:raceline} predicts 8.3\,s on gen~700001, against 11.3\,s for the local planner.
+Seeing the whole track is worth about 25\,\% of lap time, consistent with the 15--20\,\% that Howe~et~al.\ report for
+their map-based stage.
+
+\why{The baseline answered two questions. First, the mask is \emph{sufficient} for racing: with exact masks a simple
+planner never leaves the track. Second, the driver is \emph{only as good as the mask}, and a hand-written pipeline has
+many thresholds (morphology, corridor tracing, margins, look-ahead) that fail in combination on unseen layouts. This
+led to two decisions: put the main effort on segmentation coverage, and replace the hand-written driver with a learned
+one (P3). A learned driver can absorb mask imperfections if it is trained on realistically imperfect masks, and it can
+learn a preview of the road beyond the visible corridor from a teacher that has one.}
+
+% =====================================================================================================
+\section{The privileged teacher}
+\label{sec:teacher}
+
+The learned driver needs labels that are \emph{consistent} (the same situation gives the same action), \emph{fast}
+(close to the car's limits) and \emph{rich in recoveries}. Human driving is none of these. We therefore built an expert
+that knows the exact track geometry from the generator's Python twin.
+
+\subsection{Vehicle and camera calibration}
+\label{sec:calib}
+A calibration routine measures everything in the simulator, as on a test bench (\cref{tab:calib}). Camera height and
+pitch come from the linear growth of the mask width with image row on straights of known width,
+$w(v)=W\cos\theta\,(v-v_h)/h$. Steering gain and understeer come from constant-steering circles at increasing speed,
+fitted to $\kappa = k_s\,s/(1+K_{us}v^2)$. Top speed, acceleration and braking come from straight-line runs, and the
+lateral grip limit from full-lock circles at increasing throttle.
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{Calibrated quantities (simulator world units).}
+\label{tab:calib}
+\begin{tabular}{ll}
+\toprule
+Camera height / pitch & 1.68\,m / 14.6$^\circ$ \\
+Focal length / horizon row & 61.5\,px / row 44 \\
+Steering gain $k_s$ & 0.170\,m$^{-1}$ (full-lock radius 5.9\,m) \\
+Understeer gradient $K_{us}$ & $5.8\times10^{-5}$\,s$^2$/m$^2$ \\
+Top speed & 42.7\,m/s \\
+Grip $a_{\text{lat}}$ / braking / acceleration & 56.4 / 25.3 / 15.9\,m/s$^2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Raceline and speed profile}
+\label{sec:raceline}
+Let $c_i$ be the centreline nodes (spacing about 2\,m), $n_i$ the unit normals and $P_i=c_i+a_i n_i$ the line. The
+lateral offsets are bounded by $|a_i|\le h_i = W/2 - b - m_i$, with car half-width $b$ and margin $m_i=0.2$\,m. The
+classic minimum-curvature line~\cite{heilmeier2020minimum} minimises $\sum_i\|P_{i-1}-2P_i+P_{i+1}\|^2$. We make two
+corrections. (i)~Moving points toward the inside of a corner shortens the local spacing $\Delta s_i$, so the plain
+second difference under-counts curvature. Each row is reweighted by $(\bar s/\Delta s_i)^4$ from the previous solution.
+(ii)~A squared objective accepts one sharp peak in exchange for lower curvature elsewhere, but the car's steering limit
+depends on the \emph{maximum} curvature. Iteratively reweighted least squares toward the $L_p$ norm ($p$ ramped from 2
+to 8) pushes the peak down, and the plain term is kept to avoid wavy curvature:
+\begin{equation}
+  \begin{aligned}
+  \min_{a}\;&\sum_i \Big(\frac{\bar s}{\Delta s_i}\Big)^{4}\big(\lambda + \omega_i\big)\,
+  \big\|D_i\,(c + a\odot n)\big\|^2 + \varepsilon\|a\|^2\\
+  \text{s.t. }\;& -h\le a\le h,\qquad
+  \omega_i \propto \Big(\frac{|\kappa_i|}{\max_j|\kappa_j|}\Big)^{p-2},
+  \end{aligned}
+  \label{eq:raceline}
+\end{equation}
+where $D_i$ is the $i$-th row of the cyclic second-difference operator. Each iteration is an exact box-constrained
+QP, solved with ADMM~\cite{boyd2011admm}. Where the line is still tighter than full lock, the margin is relaxed locally,
+and as a last resort the line falls back to the centreline. The speed profile~\cite{kapania2016sequential} starts from
+the cornering limit
+\begin{equation}
+  v^{\text{lim}}_i=\min\Big(\sqrt{a_{\text{lat}}/|\kappa_i|},\;
+  \underbrace{\sqrt{\tfrac{k_s s_r/|\kappa_i|-1}{K_{us}}}}_{\text{steering reach}},\;v_{\max}\Big),
+  \label{eq:vlim}
+\end{equation}
+where the middle term inverts the understeer model with a steering reserve $s_r=0.9$. Forward (traction) and backward
+(braking) passes then run inside the friction ellipse,
+$a_{\text{long}}^{\text{avail}} = a_{\text{long}}\sqrt{1-(v^2\kappa/a_{\text{lat}})^2}$. An \emph{aggression}
+factor (0.95) scales all accelerations (\cref{fig:raceline}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.49\textwidth]{raceline_classic.png}\hfill
+  \includegraphics[width=0.49\textwidth]{states_classic.png}
+  \caption{Teacher labels on generated track 700001. Left: minimum-curvature raceline coloured by target speed, and
+           the speed profile (cornering limit vs.\ target) with curvature. Right: road-state labels along the
+           centreline (each colour describes the next 15\,m of road) and the curvature thresholds that define them.}
+  \label{fig:raceline}
+\end{figure*}
+
+\subsection{Road-state labels}
+\label{sec:states}
+For each centreline position, the label describes the \emph{road}, not the raceline, over the next 15\,m. This is
+roughly what the camera shows, so the label can be read from the mask. Corners are runs where
+$|\kappa|>1/40$\,m$^{-1}$ that turn by at least $15^\circ$. With $r$ the smallest radius of the visible corners, the six
+classes are: \emph{straight} (no corner in view); \emph{fast} ($r\ge18$\,m), \emph{medium} ($8\le r<18$\,m) and
+\emph{tight} corner ($r<8$\,m); \emph{chicane} (two turn directions in view); and \emph{corner exit} (past the apex with
+nothing else in view). The thresholds come from the calibrated grip: $\sqrt{a_{\text{lat}}r}$ at $r=40$\,m is about top
+speed, so gentler bends are taken flat out. Two hysteresis rules prevent label flicker: a corner counts only once 3\,m of
+it is visible, and label runs shorter than 2\,m are merged into the previous one.
+
+\why{Steering is a continuous, local quantity, but \emph{speed} depends on what lies ahead, often beyond the mask's
+reliable range. Instead of regressing a target speed directly (an ill-posed, track-specific number), DriveNet names the
+\emph{situation}. Classes are robust to mask noise, stay meaningful across tracks of different scale, and are readable
+by a human (P5). Single-label classification was chosen over multi-label for simplicity. The rare chicane class
+(about 4\,\% of frames) is kept and handled with class weights.}
+
+\subsection{Controller, perturbations and wander mode}
+\label{sec:wander}
+The teacher tracks the raceline from a pose predicted 50\,ms ahead (actuation latency) with the measured yaw rate. The
+commanded curvature is the raceline curvature (feedforward) plus lateral and heading feedback,
+$\kappa_{\text{cmd}}=\bar\kappa_{\text{rl}} - e_y/L^2 - 2e_\psi/L$, with a speed-dependent look-ahead
+$L=\mathrm{clip}(2.5+0.15\,v,\,2.5,\,8)$\,m. This is linearised pure pursuit~\cite{coulter1992pure} without its corner
+cutting. It is converted to steering by inverting the understeer model, with a yaw-rate integral term. Speed uses
+throttle feedforward from the calibrated table, a PI loop, and braking when the car is more than 3\,m/s too fast.
+
+Following DART~\cite{laskey2017dart}, \emph{perturbation bursts} (on average every 4\,s, lasting 0.3--0.9\,s, steering
+offset 0.10--0.35, sometimes a throttle offset) are added to the \emph{executed} command, while the recorded label
+stays the teacher's clean command. The data therefore contains states off the ideal line \emph{and} the correct
+action to recover from them. A burst stops when the car's side comes within 0.15\,m of the road edge, and leaving the
+road or getting stuck triggers a reset and a new episode. In the current recordings 11.8\,\% of driving frames are
+perturbed. The teacher's flying laps are 9--10\,\% slower than the raceline model predicts, with 0--0.17 resets per
+circuit on average.
+
+\emph{Wander mode} produces segmentation data only. The teacher follows the raceline shifted by a random lateral offset
+(half the time 0.5--4\,m \emph{beyond} an edge), at 60\,\% speed, with large ``look-away'' steering bursts, and
+records every third frame. These frames show the views that broke segmentation (\cref{sec:seg-iter}). Their driving
+labels follow a deliberately wrong line, so they never enter DriveNet or LSTM training.
+
+% =====================================================================================================
+\section{The learned driver}
+\label{sec:learned}
+
+\subsection{DriveNet: mask $\rightarrow$ steering and road state}
+DriveNet is a PilotNet-style CNN~\cite{bojarski2016end} on the road probability with the 40 sky rows cropped: five
+conv--BN--ReLU layers (24--64 channels, strides 2,2,2,2,1) and two fully connected layers (256, 128, dropout 0.3).
+The speed is concatenated before the heads, because the teacher's steering depends on speed through understeer.
+Two heads output the steering ($\tanh$) and six state logits. It has about 1\,M parameters. The loss is
+\begin{equation}
+  \mathcal{L}_{\text{drive}} = \lambda\,\big(\hat\delta-\delta^\star\big)^2 + \mathrm{CE}_w\big(\hat\pi, c^\star\big),
+  \qquad \lambda=20,
+\end{equation}
+with inverse-frequency class weights $w_c\propto 1/n_c$, normalised to mean 1 and capped at 5.
+The key choice is \emph{where} augmentation happens. Training images are augmented with the segmentation
+pipeline's appearance transforms (and horizontal flips with the steering negated; road states are
+direction-free) \emph{before} the frozen SegNet. DriveNet therefore learns on the realistically imperfect masks it will
+receive on unseen scenes, not on clean simulator masks. Geometric warps are disabled, because a shifted or rotated
+image would require a different steering label. Props on the road are also disabled, because the teacher never avoided
+obstacles. Planned ablations are ground-truth masks as input (upper bound) and $k$ stacked masks (motion cues).
+
+\subsection{Speed LSTM: state sequence $\rightarrow$ throttle and brake}
+In a preliminary analysis of the teacher data, the current road state explained only $R^2\approx0.26$ of the variance of
+the teacher's target speed, rising to $R^2\approx0.41$ with a short history of states. Braking depends on how long the
+car has been seeing a corner approach and how fast it is going, not on a single frame. We therefore feed the
+\emph{sequence} of DriveNet state probabilities and the speed into an LSTM~\cite{hochreiter1997lstm} (linear embedding
+32, hidden size 64, about 25\,k parameters). It outputs throttle and brake directly (sigmoid), plus the teacher's target
+speed as an auxiliary output that is never used to drive:
+\begin{equation}
+  \begin{aligned}
+  \mathcal{L}_{\text{speed}} = {}& w_t\big[(\hat\tau_t-\tau^\star_t)^2 + (\hat b_t-b^\star_t)^2\big]\\
+     &+ 0.5\,\big((\hat v_t-v^\star_t)/10\big)^2,
+  \end{aligned}
+\end{equation}
+with $w_t = 5$ where the teacher brakes ($b^\star_t>0$) and 1 elsewhere.
+Braking frames are rare (about 4\,\%), hence the weight. Training uses 5\,s windows (100 frames) with a 1\,s burn-in
+that is not scored. Half of the windows use DriveNet features computed on augmented frames, so the LSTM sees the noisier
+probabilities expected on unseen scenes. At inference the LSTM re-runs the last 5\,s from a zero state at every step,
+which takes under a millisecond. This is exactly the setting it was trained in, and no hidden state drifts over long
+runs. The planned ablations are speed only (what does the road state add?) and the teacher's true state as input (what
+do DriveNet's errors cost?).
+
+\why{Option A, with throttle and brake predicted directly, was preferred over predicting a target speed tracked by a
+PI controller, because the latter would leave a deterministic controller in the inference loop (P3). The LSTM sees only
+low-dimensional, interpretable inputs, not the mask. Its behaviour can therefore be explained in terms of road states,
+and its input could not encode appearance even if the bottleneck leaked.}
+
+\subsection{Preliminary closed-loop results}
+\Cref{tab:closedloop} shows the first DriveNet (trained on the earlier classic-track teacher data, before the balanced
+dataset) steering on the two outdoor test scenes. Speed was held by a constant-target PI controller, a temporary
+deterministic stand-in for the LSTM, and the target was adjusted by the operator during the run. The comparison with
+\cref{tab:geom} is therefore indicative only.
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{Preliminary closed-loop runs on unseen scenes (learned SegNet masks). DriveNet steers; speed is held by a
+constant-target PI controller adjusted by the operator. Best flying lap; resets and laps summed over all sessions
+(\scene{warren}: 4 sessions, \scene{mini\_monaco}: 2).}
+\label{tab:closedloop}
+\begin{tabular}{lccc}
+\toprule
+Scene & Geometric (model mask) & DriveNet best lap & Resets / laps \\
+\midrule
+\scene{warren}      & 19.1\,s & 14.9\,s & 4 / 19 \\
+\scene{mini\_monaco} & 24.9\,s & 21.7\,s & 4 / 6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The learned steering completes laps on both unseen scenes, and its best laps are faster than the geometric driver's.
+Visual inspection of these runs, together with the IoU gap of \cref{sec:seg-iter}, pointed to segmentation errors, not
+the driving policy, as the main cause of the remaining failures. That conclusion led to the dataset of the next section.
+
+% =====================================================================================================
+\section{A balanced dataset (v2)}
+\label{sec:dataset}
+
+The recordings had grown source by source (classic, wander, folded), with very different amounts and frame rates.
+The mixture was therefore implicit and hard to reason about. We rebuilt the data from scratch around an explicit
+design (\cref{tab:dataset}): seven cells of equal size. Six cells are generated: three track types (classic; folded =
+close segments; wide = 18--28\,m roads), each with \code{min\_radius} 6.5\,m, crossed with two teacher scenarios
+(driving with perturbation recoveries; wander). Each generated cell has 20 tracks per surface family (16 train / 4
+validation, \emph{split by track}) and 143 frames per track, spread evenly over the recording. The seventh cell holds
+hand-recorded frames from \scene{roboracingleague\_1} and \scene{circuit\_launch}, with validation taken from a
+\emph{separate} session.
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{Balanced dataset v2 (segmentation frames per cell). Generated cells: classic, folded and wide tracks, each
+crossed with teacher driving and wander. Scene cell: hand-recorded \scene{roboracingleague\_1} and
+\scene{circuit\_launch}. DriveNet and the LSTM use only the train/validation \emph{tracks} of the three driving cells,
+at the full 20\,Hz.}
+\label{tab:dataset}
+\begin{tabular}{lccc}
+\toprule
+Cell & Tracks (tr./val) & Frames train & Frames val \\
+\midrule
+3 track types $\times$ drive   & 80 / 20 each & 11\,440 each & 2\,860 each \\
+3 track types $\times$ wander  & 80 / 20 each & 11\,440 each & 2\,860 each \\
+2 indoor scenes (by hand)      & 2 sessions   & 11\,440      & 2\,860 \\
+\midrule
+Total (7 cells)                &              & 80\,080      & 20\,020 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{A deliberate change of protocol.} With only four labelled scenes, the two indoor taped tracks are now
+\emph{segmentation} training data, and \scene{mini\_monaco} and \scene{warren} remain the unseen test. The driving
+networks are still trained only on generated tracks. This relaxes P2 for segmentation only. The reason is that the
+taped-floor look cannot be fully covered by the generator, and the claim we want to test is about the
+\emph{driving} policy, which still never sees a test track.
+
+\textbf{Side effects to keep in mind.} The \code{min\_radius} rule removes undrivable hairpins: previously two training
+tracks had to be dropped because no line through them was drivable. Together with the new wide-road tracks, it also
+shifts the label distribution. Tight corners fall from 10.4\,\% of frames in the first teacher recordings to 3.4\,\% (current recordings: straight 32.7\,\%, fast 23.4\,\%, medium
+18.8\,\%, tight 3.4\,\%, chicane 3.7\,\%, corner exit 18.1\,\%), so the class weights matter more than before.
+
+\textbf{Progress.} At the time of writing, 211 of the 315 planned driving tracks have been recorded (126\,600 frames).
+The folded and wide wander cells are complete, the classic wander cell has just started, and the hand-recorded scene
+cell is still to be recorded.
+
+% =====================================================================================================
+\section{Discussion, limitations and next steps}
+\label{sec:discussion}
+
+\textbf{What the iterations taught us.} (i)~A strict mask bottleneck makes failures attributable. Every closed-loop
+failure so far traced back to a visible mask error. (ii)~Saturated validation IoU says little about generalisation. The
+useful signal was the per-scene error map, and the useful fix was new data, not a bigger model. (iii)~Augmentations
+are hypotheses about the test distribution, and each one can create a shortcut. They must be checked with the same
+care as model changes. (iv)~A privileged teacher with a calibrated vehicle model gives consistent, near-limit labels
+with recoveries, which human demonstrations cannot give at this scale.
+
+\textbf{Deterministic components at inference (P3).} The SegNet threshold is implicit, since DriveNet consumes
+probabilities. The constant-speed PI controller of \cref{tab:closedloop} is temporary and is replaced by the LSTM.
+The sliding-window LSTM inference is a fixed procedure but has no tuned parameters. The teacher, calibration and
+raceline are used only at training time.
+
+\textbf{Limitations.} The teacher never avoids obstacles or other cars. The road-state thresholds are hand-designed.
+Planned speed is bounded by the teacher's aggression. Lap scoring uses simulator ground truth (lap counter, centreline
+distance), which is legitimate for evaluation but unavailable on a real car. All results so far are in simulation,
+and the 1:1 scale of the simulated car differs from the physical one.
+
+\textbf{Next steps.} (1)~Finish dataset v2 and retrain segmentation. (2)~Compare model sizes on IoU and latency:
+\code{SmallUNet} (1.9\,M parameters), U-Net with MobileNetV2~\cite{sandler2018mobilenetv2} (6.6\,M), ResNet-18 (14\,M)
+and ResNet-34 (24\,M), following P4. (3)~Retrain DriveNet and the LSTM on the driving cells, and report steering MAE,
+state balanced accuracy and macro-F1, throttle/brake MAE, and closed-loop lap time and resets on all four scenes.
+(4)~Run the ablations: ground-truth mask (cost of segmentation errors), stacked masks, LSTM with speed only, and LSTM
+with the oracle state (cost of DriveNet errors).
+
+% =====================================================================================================
+\begin{thebibliography}{99}\small\itemsep0pt
+
+\bibitem{donkeycar}
+DonkeyCar contributors.
+\newblock Donkey Car: an open-source DIY self-driving platform for small-scale cars.
+\newblock \url{https://www.donkeycar.com}, accessed 2026.
+
+\bibitem{sdsandbox}
+T.~Kramer et~al.
+\newblock sdsandbox: self-driving car simulator (Unity) and gym-donkeycar.
+\newblock \url{https://github.com/tawnkramer/sdsandbox}, accessed 2026.
+
+\bibitem{pomerleau1989alvinn}
+D.~A. Pomerleau.
+\newblock {ALVINN}: An autonomous land vehicle in a neural network.
+\newblock In \emph{Advances in Neural Information Processing Systems (NIPS)}, 1989.
+
+\bibitem{bojarski2016end}
+M.~Bojarski, D.~Del~Testa, D.~Dworakowski, et~al.
+\newblock End to end learning for self-driving cars.
+\newblock \emph{arXiv:1604.07316}, 2016.
+
+\bibitem{geirhos2020shortcut}
+R.~Geirhos, J.-H. Jacobsen, C.~Michaelis, R.~Zemel, W.~Brendel, M.~Bethge, and F.~A. Wichmann.
+\newblock Shortcut learning in deep neural networks.
+\newblock \emph{Nature Machine Intelligence}, 2(11):665--673, 2020.
+
+\bibitem{ross2011dagger}
+S.~Ross, G.~Gordon, and D.~Bagnell.
+\newblock A reduction of imitation learning and structured prediction to no-regret online learning.
+\newblock In \emph{AISTATS}, 2011.
+
+\bibitem{muller2018driving}
+M.~M{\"u}ller, A.~Dosovitskiy, B.~Ghanem, and V.~Koltun.
+\newblock Driving policy transfer via modularity and abstraction.
+\newblock In \emph{Conference on Robot Learning (CoRL)}, 2018.
+
+\bibitem{sax2018midlevel}
+A.~Sax, B.~Emi, A.~R. Zamir, L.~Guibas, S.~Savarese, and J.~Malik.
+\newblock Mid-level visual representations improve generalization and sample efficiency for learning visuomotor
+  policies.
+\newblock \emph{arXiv:1812.11971}, 2018.
+
+\bibitem{chen2019lbc}
+D.~Chen, B.~Zhou, V.~Koltun, and P.~Kr{\"a}henb{\"u}hl.
+\newblock Learning by cheating.
+\newblock In \emph{Conference on Robot Learning (CoRL)}, 2019.
+
+\bibitem{codevilla2018cil}
+F.~Codevilla, M.~M{\"u}ller, A.~L{\'o}pez, V.~Koltun, and A.~Dosovitskiy.
+\newblock End-to-end driving via conditional imitation learning.
+\newblock In \emph{IEEE International Conference on Robotics and Automation (ICRA)}, 2018.
+
+\bibitem{laskey2017dart}
+M.~Laskey, J.~Lee, R.~Fox, A.~Dragan, and K.~Goldberg.
+\newblock {DART}: Noise injection for robust imitation learning.
+\newblock In \emph{Conference on Robot Learning (CoRL)}, 2017.
+
+\bibitem{chen2015deepdriving}
+C.~Chen, A.~Seff, A.~Kornhauser, and J.~Xiao.
+\newblock {DeepDriving}: Learning affordance for direct perception in autonomous driving.
+\newblock In \emph{IEEE International Conference on Computer Vision (ICCV)}, 2015.
+
+\bibitem{heilmeier2020minimum}
+A.~Heilmeier, A.~Wischnewski, L.~Hermansdorfer, J.~Betz, M.~Lienkamp, and B.~Lohmann.
+\newblock Minimum curvature trajectory planning and control for an autonomous race vehicle.
+\newblock \emph{Vehicle System Dynamics}, 58(10):1497--1527, 2020.
+
+\bibitem{kapania2016sequential}
+N.~R. Kapania, J.~Subosits, and J.~C. Gerdes.
+\newblock A sequential two-step algorithm for fast generation of vehicle racing trajectories.
+\newblock \emph{Journal of Dynamic Systems, Measurement, and Control}, 138(9), 2016.
+
+\bibitem{howe2022edge}
+M.~Howe, J.~Bockman, A.~Orenstein, S.~Podgorski, S.~Bahrami, and I.~Reid.
+\newblock The edge of disaster: A battle between autonomous racing and safety.
+\newblock \emph{arXiv:2206.15012}, 2022.
+
+\bibitem{herman2021l2r}
+J.~Herman, J.~Francis, S.~Ganju, et~al.
+\newblock Learn-to-Race: A multimodal control environment for autonomous racing.
+\newblock In \emph{IEEE/CVF International Conference on Computer Vision (ICCV)}, 2021.
+
+\bibitem{tobin2017domain}
+J.~Tobin, R.~Fong, A.~Ray, J.~Schneider, W.~Zaremba, and P.~Abbeel.
+\newblock Domain randomization for transferring deep neural networks from simulation to the real world.
+\newblock In \emph{IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, 2017.
+
+\bibitem{ronneberger2015unet}
+O.~Ronneberger, P.~Fischer, and T.~Brox.
+\newblock {U-Net}: Convolutional networks for biomedical image segmentation.
+\newblock In \emph{MICCAI}, 2015.
+
+\bibitem{he2016resnet}
+K.~He, X.~Zhang, S.~Ren, and J.~Sun.
+\newblock Deep residual learning for image recognition.
+\newblock In \emph{IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016.
+
+\bibitem{smp}
+P.~Iakubovskii.
+\newblock Segmentation Models Pytorch.
+\newblock \url{https://github.com/qubvel/segmentation_models.pytorch}, 2019.
+
+\bibitem{milletari2016vnet}
+F.~Milletari, N.~Navab, and S.-A. Ahmadi.
+\newblock {V-Net}: Fully convolutional neural networks for volumetric medical image segmentation.
+\newblock In \emph{International Conference on 3D Vision (3DV)}, 2016.
+
+\bibitem{loshchilov2019adamw}
+I.~Loshchilov and F.~Hutter.
+\newblock Decoupled weight decay regularization.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2019.
+
+\bibitem{loshchilov2017sgdr}
+I.~Loshchilov and F.~Hutter.
+\newblock {SGDR}: Stochastic gradient descent with warm restarts.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2017.
+
+\bibitem{devries2017cutout}
+T.~DeVries and G.~W. Taylor.
+\newblock Improved regularization of convolutional neural networks with cutout.
+\newblock \emph{arXiv:1708.04552}, 2017.
+
+\bibitem{boyd2011admm}
+S.~Boyd, N.~Parikh, E.~Chu, B.~Peleato, and J.~Eckstein.
+\newblock Distributed optimization and statistical learning via the alternating direction method of multipliers.
+\newblock \emph{Foundations and Trends in Machine Learning}, 3(1):1--122, 2011.
+
+\bibitem{coulter1992pure}
+R.~C. Coulter.
+\newblock Implementation of the pure pursuit path tracking algorithm.
+\newblock Technical Report CMU-RI-TR-92-01, Carnegie Mellon University, 1992.
+
+\bibitem{hochreiter1997lstm}
+S.~Hochreiter and J.~Schmidhuber.
+\newblock Long short-term memory.
+\newblock \emph{Neural Computation}, 9(8):1735--1780, 1997.
+
+\bibitem{sandler2018mobilenetv2}
+M.~Sandler, A.~Howard, M.~Zhu, A.~Zhmoginov, and L.-C. Chen.
+\newblock {MobileNetV2}: Inverted residuals and linear bottlenecks.
+\newblock In \emph{IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2018.
+
+\end{thebibliography}
+
+\end{document}

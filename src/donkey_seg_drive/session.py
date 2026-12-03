@@ -32,8 +32,13 @@ def add_circuit_args(ap: argparse.ArgumentParser, required: bool = True, scenes:
     look.add_argument("--centre-color", choices=COLOURS)
     look.add_argument("--ground", choices=OUTDOOR_GROUNDS + ("carpet",))
     look.add_argument("--road-width", type=float)
+    look.add_argument("--layout", choices=["default", "folded"], help="close road segments: folded")
+    look.add_argument("--min-gap", type=float, help="m between non-neighbouring road edges (0.3-3)")
+    look.add_argument("--max-gap", type=float, help="folded: upper end of the drawn gaps, m")
+    look.add_argument("--min-radius", type=float, help="minimum centreline radius of every arc, m (car: >= 6.5)")
 
 
 def overrides_of(args) -> dict:
-    keys = ("surface", "surface_variant", "edge_color", "centre_mode", "centre_color", "ground", "road_width")
+    keys = ("surface", "surface_variant", "edge_color", "centre_mode", "centre_color", "ground", "road_width",
+            "layout", "min_gap", "max_gap", "min_radius")
     return {k: getattr(args, k) for k in keys if getattr(args, k, None) is not None}

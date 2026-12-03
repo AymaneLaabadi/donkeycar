@@ -21,7 +21,8 @@ DEFAULTS: dict = {
     },
     "raceline": {                    # teacher raceline (raceline.py)
         "margin": 0.3,               # m kept between the car's side and the road edge (on top of car half width)
-        "relax_window": 10.0,        # m around a corner tighter than full lock where the margin drops to 0
+        "relax_window": 10.0,        # m around a corner tighter than full lock where the margin drops to 0 ...
+        "centre_band": 0.25,         # ... and if still too tight there, the line is held within +- this of the centreline
         "aggression": 0.85,          # fraction of calibrated grip / traction / braking used by the speed profile
         "v_max": 0.0,                # m/s cap, 0 = calibrated top speed
         "v_crawl": 3.0,              # m/s floor (and the speed where the curvature cannot be steered)
@@ -47,6 +48,7 @@ DEFAULTS: dict = {
         "out_dir": "teacher_data",   # <out_dir>/<split>/<circuit_id>/ (single tracks: <out_dir>/single/)
         "frames_per_circuit": 1200,  # 60 s at 20 Hz (~5-8 laps) per circuit with --split
         "exclude_seeds": [196815, 337499],   # no drivable line (hairpin tighter than full lock on a 4 m road)
+        "max_infeasible": 10,        # raceline samples tighter than full lock above which a --split circuit is SKIPPED
         "latency_s": 0.05,           # pose predicted this far ahead (true delay 0.08-0.13 s; under-compensating is
                                      # the robust side: tested stable for true delays 0.05-0.15 s)
         "lookahead": [2.5, 0.15, 8.0],       # tracking distance L = clip(a + b v, a, c), m (gains 1/L^2, 2/L)
@@ -86,9 +88,12 @@ DEFAULTS: dict = {
     "drivenet": {                    # mask -> steering + road state (drivenet.py, train_drivenet.py)
         "cache_dir": "cache_drive",  # decoded teacher frames (drive_data.py)
         "out_dir": "runs_drive",
-        "segnet_run": "runs/20261118-215828_unet_resnet34_aug",   # frozen segmentation model
+        "segnet_run": "runs/20261203-022405_small_unet_aug",   # frozen segmentation model
         "segnet_checkpoint": "best.pt",
         "textures": "cache_v2/textures/textures.npy",            # background-noise textures of the seg training
+        "manifest": None,            # balanced dataset manifest: train / val = its driving-cell tracks (overrides splits)
+        "max_frames_per_track": 600, # with a manifest: first N frames of each recording (30 s; equal weight per track)
+        "splits": ["train"],         # teacher splits trained on (e.g. [train, folded]); validation = circuits of the first
         "input": "pred",             # pred = SegNet's mask (the real setting) | gt = the sim's mask (ablation)
         "stack": 1,                  # masks per sample (this frame + k-1 before it)
         "val_circuits": "auto_per_surface",   # or a list of circuit ids
@@ -102,7 +107,30 @@ DEFAULTS: dict = {
         "class_weight_cap": 5.0,
         "seed": 0,
         "model": {"crop_top": 40, "width_mult": 1.0, "dropout": 0.3, "speed_scale": 40.0},
-        "augment": {},               # overrides of donkey_seg_train AugmentConfig (affine is always off)
+        "augment": {"prop_on_road_p": 0.0},   # overrides of donkey_seg_train AugmentConfig (affine is always off;
+                                     # no props ON the road: the teacher's steering never avoided obstacles)
+    },
+    "lstm": {                        # state sequence + speed -> throttle / brake (speed_lstm.py, train_lstm.py)
+        "drivenet_run": None,        # DriveNet run whose outputs are the inputs (None = latest); its cache, val circuits
+        "out_dir": "runs_lstm",
+        "inputs": ["state", "speed"],   # state = DriveNet probabilities; + "steer" (|DriveNet steering|);
+                                     # "state_gt" = the teacher's true state (oracle ablation, not drivable)
+        "speed_scale": 40.0,         # m/s -> input scale
+        "aug_features": True,        # also DriveNet features from augmented frames (train circuits) ...
+        "aug_p": 0.5,                # ... used by this share of the training windows
+        "window": 100,               # frames per window (5 s at 20 Hz) = the live history length
+        "burn_in": 20,               # first outputs of a mid-sequence window are not scored (no history yet)
+        "stride": 25,                # frames between training window starts
+        "embed": 32, "hidden": 64, "layers": 1, "dropout": 0.1,
+        "epochs": 40,
+        "batch_size": 64,
+        "num_workers": 0,            # windows are slices of in-memory arrays: workers do not pay off
+        "lr": 2.0e-3,
+        "weight_decay": 1.0e-4,
+        "warmup_epochs": 1,
+        "brake_weight": 5.0,         # loss weight of frames where the teacher brakes (~4 % of frames)
+        "vtarget_weight": 0.5,       # auxiliary loss on the teacher's target speed (error / 10 m/s, squared)
+        "seed": 0,
     },
     "control": {                     # low-level actuation of the teacher (control.py)
         "steer_rate": 20.0,          # max steering change per second (full range = 2); the sim applies it next frame
@@ -140,4 +168,11 @@ def load_config(path: str | Path | None = "drive.yaml") -> dict:
     for k in ("cache_dir", "out_dir", "segnet_run", "textures"):
         p = Path(cfg["drivenet"][k])
         cfg["drivenet"][k] = str(p if p.is_absolute() else (base_dir / p).resolve())
+    for k in ("out_dir", "drivenet_run"):
+        if cfg["lstm"][k]:
+            p = Path(cfg["lstm"][k])
+            cfg["lstm"][k] = str(p if p.is_absolute() else (base_dir / p).resolve())
+    if cfg["drivenet"]["manifest"]:
+        p = Path(cfg["drivenet"]["manifest"])
+        cfg["drivenet"]["manifest"] = str(p if p.is_absolute() else (base_dir / p).resolve())
     return cfg

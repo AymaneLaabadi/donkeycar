@@ -35,10 +35,12 @@ from .states import STATES
 
 
 def auto_val(teacher_root: Path, names: list[str]) -> list[str]:
-    """First circuit of each surface in recording order (summary.json time)."""
+    """First circuit of each surface in recording order (summary.json time), among the circuits of teacher_root
+    (the FIRST of drivenet.splits: validation stays on the same circuits when more splits are added)."""
     items = []
     for c in names:
-        s = json.loads((teacher_root / c / "summary.json").read_text(encoding="utf-8"))
+        if not (teacher_root / c / "summary.json").exists():
+            continue
         first = json.loads((teacher_root / c / "meta.jsonl").open(encoding="utf-8").readline())
         items.append((first["wall_time"], c, first["track"]["surface"]))
     seen, out = set(), []
@@ -190,10 +192,21 @@ def train(cfg: dict, args, device) -> Path:
     dc = cfg["drivenet"]
     torch.manual_seed(dc["seed"])
     np.random.seed(dc["seed"])
-    teacher_root = Path(cfg["teacher"]["out_dir"]) / args.split
-    cache = DriveCache(build_cache(teacher_root, Path(dc["cache_dir"]) / args.split))
-    names = cache.info["circuits"]
-    val = auto_val(teacher_root, names) if dc["val_circuits"] == "auto_per_surface" else list(dc["val_circuits"])
+    if dc.get("manifest"):
+        # balanced dataset: the train / val TRACKS of its driving cells, all frames (same val tracks as the seg model)
+        from donkey_seg_datagen.balanced import drive_tracks
+        man = json.loads(Path(dc["manifest"]).read_text(encoding="utf-8"))
+        tr_t, va_t = drive_tracks(man, "train"), drive_tracks(man, "val")
+        dirs = [Path(t["root"]) / t["split"] / t["circuit"] for t in tr_t + va_t]
+        cache = DriveCache(build_cache([], Path(dc["cache_dir"]) / f"manifest_{man['name']}", dirs=dirs,
+                                       max_frames=dc["max_frames_per_track"]))
+        val = [t["circuit"] for t in va_t]
+    else:
+        splits = list(dc["splits"])
+        roots = [Path(cfg["teacher"]["out_dir"]) / s for s in splits]
+        cache = DriveCache(build_cache(roots, Path(dc["cache_dir"]) / "+".join(splits)))
+        names = cache.info["circuits"]
+        val = auto_val(roots[0], names) if dc["val_circuits"] == "auto_per_surface" else list(dc["val_circuits"])
     tr_idx, va_idx = cache.indices(exclude=val), cache.indices(val)
     counts = np.bincount(cache.lab["state"][tr_idx], minlength=len(STATES))
     w = class_weights(counts, dc["class_weight_cap"])
@@ -264,7 +277,7 @@ def train(cfg: dict, args, device) -> Path:
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="drive.yaml")
-    ap.add_argument("--split", default="train")
+    ap.add_argument("--splits", nargs="+", help="teacher splits (default drivenet.splits; validation: first one)")
     ap.add_argument("--input", choices=["pred", "gt"])
     ap.add_argument("--stack", type=int)
     ap.add_argument("--epochs", type=int)
@@ -276,7 +289,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     dc = cfg["drivenet"]
-    for k in ("input", "stack", "epochs", "batch_size", "num_workers"):
+    for k in ("input", "stack", "epochs", "batch_size", "num_workers", "splits"):
         if getattr(args, k) is not None:
             dc[k] = getattr(args, k)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

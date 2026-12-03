@@ -215,6 +215,13 @@ near-duplicates, so a random frame split would measure memorisation. `test` = un
 image only (background noise texture, shadows, colour/gamma/hue, rare gray/channel shuffle, sensor
 noise, cutout). A flipped frame has `steering` negated in its meta.
 
+**Clutter, highlights, blur.** Generated scenes have empty surroundings; `circuit_launch` and `roboracingleague_1`
+have roofs, walls and furniture. Step 0 of the augmentation (`clutter_p`) pastes a procedural roof, walls along the
+horizon and props on the floor (random colour, bank texture, subtle scattered noise), roof/walls on background
+pixels only; a prop may cover the road (`prop_on_road_p`), the mask then becomes background there (DriveNet sets it
+to 0: the teacher never avoided obstacles). `highlight_p` brightens soft polygons (lights, reflections), `blur_p`
+applies a light box blur. Preview: `out/seg_check/preview_clutter.png`.
+
 **Carpet rule.** On carpet tracks road and floor are the same carpet and only the tape lines separate
 them. Texturing the background there would teach the shortcut "textured = not road", so samples whose
 `surface` is in `augment.background_skip_surfaces` (default `[carpet]`) never get background noise. All
@@ -281,6 +288,10 @@ python -m donkey_seg_drive.train_drivenet                        # DriveNet -> r
 python -m donkey_seg_drive.train_drivenet --eval runs_drive/<run>   # re-evaluate (val circuits)
 python -m donkey_seg_drive.live_drivenet --scene warren --speed 12      # the model steers (sim), latest run
 python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow    # teacher drives, model predicts alongside
+python -m donkey_seg_drive.train_lstm                            # speed LSTM on the latest DriveNet -> runs_lstm/
+python -m donkey_seg_drive.train_lstm --eval runs_lstm/<run>     # re-evaluate (val circuits)
+python -m donkey_seg_drive.live_drivenet --scene warren --lstm          # fully learned: DriveNet steers, LSTM throttle/brake
+python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow --lstm   # LSTM vs teacher throttle / brake
 ```
 
 **Step 2, teacher raceline** (`track.py`, `raceline.py`). Track geometry comes offline from the seed
@@ -318,6 +329,27 @@ bursts replace the steering, speed x 0.6 (6-22 m/s), every 3rd frame recorded. S
 `data_generation_config.yaml` (150 seeds in [500000, 700000), surface / edge colour / centre line balanced). Wander
 circuits are marked `mode: wander` and never enter the DriveNet / LSTM cache.
 
+**Close road segments** (sim build of 2026-11-28; sdsandbox `docs/SEGMENTATION.md` "Close road segments"). gen_track
+overrides `layout: folded` (parallel legs, out-and-back hairpins, serpentines), `min_gap` (0.3-3 m between the
+edges of non-neighbouring parts), `max_gap`, `min_radius` (2-15 m; 6.5 = drivable at full lock, ~5.9 m). Without
+them every existing seed is unchanged. Splits `folded` (40 teacher-driving tracks, seeds 720000-800000) and
+`folded_wander` (100 wander tracks, 800000-900000) in `data_generation_config.yaml` use them through the new
+per-split `overrides:` (a list = round-robin). The teacher starts its raceline / centreline searches at node 0 and
+searches locally (a global nearest point could snap to the neighbouring segment), and skips (SKIPPED.json) a circuit
+whose raceline is tighter than full lock (`teacher.max_infeasible`); the raceline falls back to the centreline where
+its optimised line pinches a > 180 deg turn below the centreline's radius (`raceline.centre_band`). DriveNet trains on
+several teacher splits (`drivenet.splits`, validation on the circuits of the first).
+
+**Balanced dataset v2** (`dataset.yaml`, `python -m donkey_seg_datagen.balanced [--check]`; recollected from scratch
+2026-11-29). 7 equal cells: 3 track types (classic, folded = close segments, wide = 18-28 m roads; all with
+`min_radius: 6.5`) x 2 teacher scenarios (driving incl. perturbation recoveries, wander), 20 tracks per surface family
+per cell (16 train + 4 val, split BY TRACK), 143 frames per track; plus a hand-recorded scene cell:
+`roboracingleague_1` + `circuit_launch`, 5 720 train frames per scene (`scenes_train`) and 1 430 val frames from a
+separate session (`scenes_val`). Total 80 080 train + 20 020 val frames. **Changed rule:** those two scenes are now
+segmentation training / validation data; the unseen test is `mini_monaco` + `warren` (split `eval`). DriveNet / LSTM
+stay on teacher data (the driving cells' tracks; `drive.yaml drivenet.manifest`). Segmentation: `train.yaml
+data.manifest`; evaluate reports per surface and per cell.
+
 **Step 5, data check** (`data_check.py`): FAIL on missing files / broken sequences / bad labels, WARN on dropped
 telemetry and resets; label statistics per road state, class weights, validation split (first circuit per surface).
 
@@ -326,6 +358,15 @@ telemetry and resets; label statistics per road state, class weights, validation
 concatenated) -> steering (tanh, MSE) + road state (6 classes, class-weighted CE). Augmentation = the segmentation
 training's appearance pipeline + hflip (steering negated), applied before SegNet so DriveNet learns on imperfect
 masks; no geometric warp. `--input gt` (sim mask) and `--stack k` are ablations. Split by circuit (5 val circuits).
+
+**Step 7, speed LSTM** (`speed_lstm.py`, `train_lstm.py`). Per frame: DriveNet's 6 state probabilities + speed
+(+ `|steering|` with `--inputs state speed steer`) -> Linear -> LSTM (64) -> throttle, brake (sigmoid) and the
+teacher's target speed (auxiliary, shown only). ~25 k params. Labels: the teacher's clean throttle / brake. Inputs are
+the frozen SegNet + DriveNet outputs, computed once per DriveNet run (`<run>/lstm_features_*.npz`, clean + augmented
+frames); same cache and val circuits as the DriveNet run. Trained on 5 s windows (burn-in 1 s); live inference re-runs
+the last 5 s from a zero state every frame, exactly as trained (no drifting hidden state, ~0.5 ms). Brake frames are
+rare (~4 %) and weighted x5. Ablations: `--inputs speed` (no road state), `--inputs state_gt speed` (the teacher's
+true state: the cost of DriveNet's errors). Settings: `lstm:` in `src/donkey_seg_drive/config.py`.
 
 ## Label caveats (SEGMENTATION.md)
 

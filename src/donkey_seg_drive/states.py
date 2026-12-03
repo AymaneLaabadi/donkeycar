@@ -37,7 +37,8 @@ import numpy as np
 
 from .config import load_config
 from .geometry import load_calib
-from .raceline import catmull_rom_closed, compute_raceline, plan_circuits, signed_curvature_closed
+from .raceline import (add_layout_args, catmull_rom_closed, cli_overrides, compute_raceline, plan_circuits,
+                       signed_curvature_closed)
 from .track import Track
 
 STATES = ("straight", "fast_corner", "medium_corner", "tight_corner", "chicane", "corner_exit")
@@ -277,19 +278,20 @@ def main(argv=None) -> None:
     src.add_argument("--seeds", type=int, nargs="+")
     src.add_argument("--split", help="every generated circuit of <output.dir>/<split>/plan.json")
     ap.add_argument("--road-width", type=float)
+    add_layout_args(ap)
     ap.add_argument("--no-plot", action="store_true", help="no per-track plots (the balance plot is always written)")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     calib = load_calib(cfg["calib_file"])
     out_dir = Path(cfg["states"]["out_dir"])
-    todo = [(s, args.road_width) for s in args.seeds] if args.seeds else plan_circuits(cfg, args.split)
+    todo = [(s, cli_overrides(args)) for s in args.seeds] if args.seeds else plan_circuits(cfg, args.split)
     p = cfg["states"]
     print(f"lookahead {p['lookahead']} m, r_straight {p['r_straight']} m, r_fast {p['r_fast']} m, "
           f"r_tight {p['r_tight']} m, min turn {p['min_turn_deg']} deg")
     print(f"{'circuit':>12} {'corners':>7}  " + " ".join(f"{n[:10]:>10}" for n in STATES) + "   (% of time)")
     tot_t, tot_d = np.zeros(len(STATES)), np.zeros(len(STATES))
     for seed, rw in todo:
-        tr = Track.from_seed(seed, cfg["trackgen_ref"], rw)
+        tr = Track.from_seed(seed, cfg["trackgen_ref"], overrides=rw)
         rs = road_states(tr, cfg)
         rl = compute_raceline(tr, calib, cfg)
         w = time_weights(rs, rl)

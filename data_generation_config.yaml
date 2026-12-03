@@ -35,43 +35,104 @@ camera:
 
 generated_scene: generated_road   # gen_track only works in this scene
 # Labelled existing scenes (sdsandbox SEGMENTATION.md, all verified). EVALUATION ONLY, never trained on.
+# Existing (hand-built) scenes with exact labels. roboracingleague_1 and circuit_launch are recorded BY HAND for the
+# segmentation training / validation (scenes_train / scenes_val: different sessions); mini_monaco and warren are
+# never trained on: the unseen test (split eval).
 eval_scenes: [mini_monaco, warren, circuit_launch, roboracingleague_1]
 
-# A circuit is one track: a gen_track seed (+ optional forced look) or one eval scene.
+# A circuit is one track: a gen_track seed (+ optional forced overrides) or one existing scene.
 #   kind: generated  seed_range [lo, hi) never overlaps another split's; plan_seed draws the seeds;
-#                    stratify: balance these gen_track overrides round-robin (surface, edge_color, centre_mode)
+#                    stratify: balance these gen_track overrides round-robin (surface, edge_color, centre_mode);
+#                    overrides: fixed gen_track overrides, a list = round-robin
 #   kind: scenes     one circuit per scene, scenes from eval_scenes only
-# Many short circuits give far more look variety than a few long ones. Manual driving effort:
-#   train 40 x 300 = 12000 frames, test 10 x 100 = 1000, eval 4 x 250 = 1000.
+# The balanced dataset (dataset.yaml) takes 20 tracks per surface from each generated split below, 167 frames each.
 splits:
-  train:                  # generated tracks only
+  classic_drive:         # classic tracks, TEACHER driving (raceline + perturbation recoveries)
+                          # python -m donkey_seg_drive.teacher --split classic_drive
     kind: generated
-    circuits: 40          # 8 per surface family
-    frames: 300           # saved frames per circuit
-    frame_step: 2         # save at most every 2nd telemetry frame
-    seed_range: [100000, 500000]
-    plan_seed: 11
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [100000, 200000]
+    plan_seed: 21
+    frames: 600           # 30 s at 20 Hz (DriveNet / LSTM use the full rate)
+    frame_step: 1
     stratify: [surface]
-  test:                   # unseen generated tracks (in-distribution generalisation)
+    overrides:
+      min_radius: 6.5     # every corner drivable at full lock (~5.9 m): no skipped tracks
+  classic_wander:        # classic tracks, TEACHER wander (off the road, looking across / away)
+                          # python -m donkey_seg_drive.teacher --split classic_wander --wander
     kind: generated
-    circuits: 10          # 2 per surface family
-    frames: 100
-    frame_step: 4
-    seed_range: [900000, 1000000]
-    plan_seed: 12
-    stratify: [surface]
-  wander:                 # recorded by the TEACHER in wander mode (python -m donkey_seg_drive.teacher --split wander
-                          # --wander), not by hand: segmentation data with off-road / across-the-track views
-    kind: generated
-    circuits: 150         # 30 per surface family
-    frames: 200           # saved frames per circuit
-    frame_step: 3         # every 3rd telemetry frame (20 Hz -> ~7 per second)
-    seed_range: [500000, 700000]
-    plan_seed: 13
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [200000, 300000]
+    plan_seed: 22
+    frames: 200           # recorded every 3rd telemetry frame (~30 s)
+    frame_step: 3
     stratify: [surface, edge_color, centre_mode]
-  eval:                   # the four existing scenes, never used for training
+    overrides:
+      min_radius: 6.5     # every corner drivable at full lock (~5.9 m): no skipped tracks
+  folded_drive:          # close road segments (parallel legs, hairpins, serpentines), TEACHER driving
+                          # python -m donkey_seg_drive.teacher --split folded_drive
+    kind: generated
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [300000, 400000]
+    plan_seed: 23
+    frames: 600           # 30 s at 20 Hz (DriveNet / LSTM use the full rate)
+    frame_step: 1
+    stratify: [surface]
+    overrides:
+      layout: folded      # close road segments
+      min_gap: [0.3, 0.6, 1.0, 2.0]
+      min_radius: 6.5
+  folded_wander:         # close road segments, TEACHER wander
+                          # python -m donkey_seg_drive.teacher --split folded_wander --wander
+    kind: generated
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [400000, 500000]
+    plan_seed: 24
+    frames: 200           # recorded every 3rd telemetry frame (~30 s)
+    frame_step: 3
+    stratify: [surface, edge_color, centre_mode]
+    overrides:
+      layout: folded      # close road segments
+      min_gap: [0.3, 0.6, 1.0, 2.0]
+      min_radius: 6.5
+  wide_drive:            # 18-28 m roads, TEACHER driving
+                          # python -m donkey_seg_drive.teacher --split wide_drive
+    kind: generated
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [500000, 600000]
+    plan_seed: 25
+    frames: 600           # 30 s at 20 Hz (DriveNet / LSTM use the full rate)
+    frame_step: 1
+    stratify: [surface]
+    overrides:
+      road_width: [18.0, 23.0, 28.0]   # very wide roads: plain floor without lines in sight IS road
+      min_radius: 6.5
+  wide_wander:           # 18-28 m roads, TEACHER wander
+                          # python -m donkey_seg_drive.teacher --split wide_wander --wander
+    kind: generated
+    circuits: 105         # 21 per surface: 20 used by dataset.yaml + 1 spare per surface
+    seed_range: [600000, 700000]
+    plan_seed: 26
+    frames: 200           # recorded every 3rd telemetry frame (~30 s)
+    frame_step: 3
+    stratify: [surface, edge_color, centre_mode]
+    overrides:
+      road_width: [18.0, 23.0, 28.0]   # very wide roads: plain floor without lines in sight IS road
+      min_radius: 6.5
+  scenes_train:           # BY HAND (python -m donkey_seg_datagen.collect --split scenes_train): segmentation only.
+                          # Drive normal laps AND leave the tape: outside the track, looking across it, near walls
     kind: scenes
-    scenes: [mini_monaco, warren, circuit_launch, roboracingleague_1]
+    scenes: [roboracingleague_1, circuit_launch]
+    frames: 5720          # per scene (10 frames/s -> ~10 min of driving each)
+    frame_step: 2
+  scenes_val:             # BY HAND, a SEPARATE session (python -m donkey_seg_datagen.collect --split scenes_val)
+    kind: scenes
+    scenes: [roboracingleague_1, circuit_launch]
+    frames: 1430          # per scene (~2.5 min each)
+    frame_step: 2
+  eval:                   # BY HAND: the unseen test scenes, never trained on (python -m donkey_seg_datagen.collect --split eval)
+    kind: scenes
+    scenes: [mini_monaco, warren]
     frames: 250
     frame_step: 4
 

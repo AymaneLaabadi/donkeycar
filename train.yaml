@@ -15,9 +15,14 @@ data:
   seed: 0                       # global seed: python, numpy, torch, shuffle order
   # Extra TRAINING data recorded by the teacher (frames of the val circuits are always dropped; val / test / eval
   # stay the manual data, so the numbers compare with earlier runs). Remove both lines for a manual-data-only run.
+  # Balanced dataset (dataset.yaml -> python -m donkey_seg_datagen.balanced). When set, train / val come from it and
+  # val_circuits / extra_train below are ignored:
+  manifest: datasets/balanced_v2/manifest.json
   extra_train:
     - {root: teacher_data, split: train, every: 4}    # teacher driving at 20 Hz -> every 4th frame (~10k)
     - {root: teacher_data, split: wander, every: 1}   # wander mode, already every 3rd frame (~30k)
+    - {root: teacher_data, split: folded, every: 4}
+    - {root: teacher_data, split: folded_wander, every: 1}
 
 train:                          # python -m donkey_seg_train.train [--no-augment] [--model M] [--resume runs/<run>/last.pt]
   epochs: 40
@@ -68,3 +73,21 @@ augment:
   cutout_p: 0.5
   cutout_holes: [1, 4]
   cutout_size: [0.05, 0.15]
+  # 0. Clutter (before geometry; image + mask): procedural roof / walls / props that generated scenes lack
+  #    (circuit_launch, roboracingleague_1). Random colour + bank texture + subtle scattered noise per element.
+  clutter_p: 0.5
+  horizon_row: 44               # raw-frame horizon (drive_calib.json v_h)
+  roof_p: 0.4
+  wall_p: 0.6
+  prop_count: [0, 6]
+  prop_on_road_p: 0.1           # a prop on the road turns those mask pixels into background
+  clutter_noise: [0.005, 0.05]
+  prop_far: 0.35                # props only in the far part of the floor ...
+  prop_max_h: 0.3               # ... and at most 30 % of the frame high
+  ground_texture_p: 0.3         # one texture over road AND floor below the horizon (labels unchanged)
+  ground_texture_alpha: [0.15, 0.5]
+  # Highlights (lights / floor reflections) and light blur (less reliance on fine texture)
+  highlight_p: 0.2
+  highlight_strength: [0.1, 0.35]
+  blur_p: 0.15
+  blur_k: [2, 3]
