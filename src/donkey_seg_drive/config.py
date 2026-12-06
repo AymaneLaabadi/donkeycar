@@ -99,22 +99,37 @@ DEFAULTS: dict = {
         "val_circuits": "auto_per_surface",   # or a list of circuit ids
         "epochs": 30,
         "batch_size": 128,
-        "num_workers": 6,            # Windows: spawn workers; the script is guarded by __main__
+        "num_workers": 12,           # live pipeline (mask_bank off): CPU augmentation workers; with the bank at most
+                                     # mask_bank.read_workers are used. Windows: the script is guarded by __main__
+        "mask_bank": {               # SegNet masks computed ONCE (drive_data.build_mask_bank): training reads them
+            "variants": 4,           # augmented draws per train frame (x2 with the flip at training time); 0 = off:
+                                     # SegNet + augmentation run live every epoch (CPU-bound, ~10x slower)
+            "workers": 0,            # DataLoader workers while building (0 = all CPUs but one, at most 8)
+            "read_workers": 4,       # training workers with the bank (they only read masks; each is a process)
+            "batch_size": 256,
+        },
         "lr": 1.0e-3,
         "weight_decay": 1.0e-4,
         "warmup_epochs": 1,
+        "vt_loss_weight": 1.0,       # + w * MSE(target speed / 10 m/s) with vt_head
         "steer_loss_weight": 20.0,   # loss = w * MSE(steering) + weighted CE(state)
         "class_weight_cap": 5.0,
         "seed": 0,
-        "model": {"crop_top": 40, "width_mult": 1.0, "dropout": 0.3, "speed_scale": 40.0},
+        "model": {"crop_top": 40, "width_mult": 1.0, "dropout": 0.3, "speed_scale": 40.0,
+                  "reduce": 0, "fc": 256, "head": 128,
+                  "vt_head": True},  # + the teacher's target speed from the image (anticipation for the LSTM)   # size: see drivenet.py (small: reduce 16, fc 64, head 64)
         "augment": {"prop_on_road_p": 0.0},   # overrides of donkey_seg_train AugmentConfig (affine is always off;
                                      # no props ON the road: the teacher's steering never avoided obstacles)
     },
     "lstm": {                        # state sequence + speed -> throttle / brake (speed_lstm.py, train_lstm.py)
         "drivenet_run": None,        # DriveNet run whose outputs are the inputs (None = latest); its cache, val circuits
         "out_dir": "runs_lstm",
-        "inputs": ["state", "speed"],   # state = DriveNet probabilities; + "steer" (|DriveNet steering|);
+        "inputs": ["state", "vt", "speed"],   # state = DriveNet probabilities; vt = DriveNet's target speed
+                                     # (needs a DriveNet with model.vt_head); + "steer" (|DriveNet steering|);
                                      # "state_gt" = the teacher's true state (oracle ablation, not drivable)
+        "speed_input": "seq",        # "head": current speed at the output head only (anticipate from the state);
+                                     # "seq": speed in the LSTM sequence (reads the teacher's actions back: late)
+        "head_hidden": 32,           # MLP of the head (speed_input "head")
         "speed_scale": 40.0,         # m/s -> input scale
         "aug_features": True,        # also DriveNet features from augmented frames (train circuits) ...
         "aug_p": 0.5,                # ... used by this share of the training windows
@@ -128,9 +143,22 @@ DEFAULTS: dict = {
         "lr": 2.0e-3,
         "weight_decay": 1.0e-4,
         "warmup_epochs": 1,
-        "brake_weight": 5.0,         # loss weight of frames where the teacher brakes (~4 % of frames)
+        "brake_weight": 2.0,         # loss weight of frames where the teacher brakes (~6 % of frames); 5 made the
+                                     # model brake ~1.7x more often than the teacher in medium / tight corners
+        "dagger": {                  # closed-loop training (lstm_replay.py): after the teacher epochs, the LSTM drives
+            "rounds": 4,             # the replay on the train tracks, the teacher's speed controller labels each step
+            "epochs": 10,            # at the model's own speed; rollouts join the training set. 0 rounds = off
+            "lr_factor": 0.5,        # lr of the DAgger epochs (cosine, no warm-up)
+        },
         "vtarget_weight": 0.5,       # auxiliary loss on the teacher's target speed (error / 10 m/s, squared)
         "seed": 0,
+    },
+    "live": {                        # live_drivenet
+        "launch_s": 1.0,             # DETERMINISTIC launch (user's decision): after the start and after every reset
+        "launch_throttle": 1.0,      # the LSTM's throttle / brake are replaced by this throttle (no brake) ...
+        "launch_speed": 5.0,         # ... for launch_s seconds or until this speed (m/s); steering stays DriveNet's.
+        "trace_dir": "out/live_traces",   # drive mode: one CSV per run, every frame (written as it goes)
+                                     # launch_s 0 = off. The LSTM keeps receiving every frame meanwhile.
     },
     "control": {                     # low-level actuation of the teacher (control.py)
         "steer_rate": 20.0,          # max steering change per second (full range = 2); the sim applies it next frame

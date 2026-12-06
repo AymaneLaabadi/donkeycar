@@ -1,6 +1,6 @@
 {
  "created": "2026-11-19 01:10:26",
- "sim_exe": "C:\\Users\\ayman\\Projects\\DonkeyCar Project\\Builds\\DonkeySimWin\\donkey_sim.exe",
+ "sim_exe": "../Builds/DonkeySimWin/donkey_sim.exe",
  "camera_config": {
   "img_w": 160,
   "img_h": 120,

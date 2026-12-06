@@ -8,6 +8,8 @@ Two packages in one project:
   the **drivable-road mask of the same frame** (single-channel uint8 PNG, 0 background / 1 road).
 * **`donkey_seg_train`**: training side. Cached data pipeline with online augmentation and PyTorch
   DataLoaders, models, training loop, evaluation and a live test in the sim.
+* **`donkey_seg_drive`**: learned driver on top of the segmentation (section 4): a teacher on generated tracks,
+  DriveNet (mask -> steering, road state, target speed) and a speed LSTM (throttle, brake).
 
 **Data roles.** Training data comes **only from generated tracks** (`gen_track`), balanced over the five
 surface families. A separate **evaluation set** is collected from the four labelled existing scenes
@@ -27,8 +29,14 @@ DonkeyCar Project/
     generated_data/                      old build's frames: archive, not resumable (see below)
     cache_v2/                            prepared training data for generated_data_v2 (safe to delete)
     cache/                               prepared data of the old archive (used by the old runs/)
+    teacher_data/                        teacher recordings for the driver (git-ignored)
+    datasets/                            balanced dataset manifests (git-ignored)
+    cache_drive/                         driver caches + SegNet mask bank (git-ignored, safe to delete)
+    runs/  runs_drive/  runs_lstm/       trained SegNet / DriveNet / LSTM runs (git-ignored)
+    out/                                 plots, live frame logs (out/live_traces/) (git-ignored)
     src/donkey_seg_datagen/              collector
     src/donkey_seg_train/                training
+    src/donkey_seg_drive/                learned driver
 ```
 
 ## Install
@@ -252,14 +260,14 @@ if __name__ == "__main__":            # required on Windows when num_workers > 0
         ...                              # use ignore_index=255 in the loss
 ```
 
-## 4. Learned driver (`donkey_seg_drive`, branch `learned-driver`, work in progress)
+## 4. Learned driver (`donkey_seg_drive`)
 
-The geometric driver (mask -> BEV corridor -> min-curvature QP -> pure pursuit) lives on `master`; this branch
-replaces it with a learned one. Plan:
+Replaces the earlier geometric driver (mask -> BEV corridor -> min-curvature QP -> pure pursuit; kept in the git
+history, commit `311208b`) with a learned one:
 
 ```
-RGB -> SegNet (frozen, step 3) -> road mask -> DriveNet (CNN) -> steering angle + road-state class (single label)
-                                                    state probabilities (sequence) -> LSTM -> throttle, brake
+RGB -> SegNet (frozen, step 3) -> road mask -> DriveNet (CNN) -> steering + road-state class + target speed
+                                   state probabilities + target speed + speed (sequence) -> LSTM -> throttle, brake
 ```
 
 * Labels come from a **teacher**: an expert driver on a raceline computed from the generated track's geometry, with
@@ -288,6 +296,7 @@ python -m donkey_seg_drive.train_drivenet                        # DriveNet -> r
 python -m donkey_seg_drive.train_drivenet --eval runs_drive/<run>   # re-evaluate (val circuits)
 python -m donkey_seg_drive.live_drivenet --scene warren --speed 12      # the model steers (sim), latest run
 python -m donkey_seg_drive.live_drivenet --seed 700001 --mode shadow    # teacher drives, model predicts alongside
+python -m donkey_seg_drive.train_drivenet --small               # 160 k-parameter DriveNet (used for the results)
 python -m donkey_seg_drive.train_lstm                            # speed LSTM on the latest DriveNet -> runs_lstm/
 python -m donkey_seg_drive.train_lstm --eval runs_lstm/<run>     # re-evaluate (val circuits)
 python -m donkey_seg_drive.live_drivenet --scene warren --lstm          # fully learned: DriveNet steers, LSTM throttle/brake
@@ -359,14 +368,59 @@ concatenated) -> steering (tanh, MSE) + road state (6 classes, class-weighted CE
 training's appearance pipeline + hflip (steering negated), applied before SegNet so DriveNet learns on imperfect
 masks; no geometric warp. `--input gt` (sim mask) and `--stack k` are ablations. Split by circuit (5 val circuits).
 
-**Step 7, speed LSTM** (`speed_lstm.py`, `train_lstm.py`). Per frame: DriveNet's 6 state probabilities + speed
-(+ `|steering|` with `--inputs state speed steer`) -> Linear -> LSTM (64) -> throttle, brake (sigmoid) and the
-teacher's target speed (auxiliary, shown only). ~25 k params. Labels: the teacher's clean throttle / brake. Inputs are
-the frozen SegNet + DriveNet outputs, computed once per DriveNet run (`<run>/lstm_features_*.npz`, clean + augmented
-frames); same cache and val circuits as the DriveNet run. Trained on 5 s windows (burn-in 1 s); live inference re-runs
-the last 5 s from a zero state every frame, exactly as trained (no drifting hidden state, ~0.5 ms). Brake frames are
-rare (~4 %) and weighted x5. Ablations: `--inputs speed` (no road state), `--inputs state_gt speed` (the teacher's
-true state: the cost of DriveNet's errors). Settings: `lstm:` in `src/donkey_seg_drive/config.py`.
+*Target speed head* (`drivenet.model.vt_head`, loss weight `vt_loss_weight`): a third output regresses the teacher's
+raceline target speed from the trunk features ONLY (no speed input: the teacher's target is close to its current
+speed, so a head that sees the speed copies it). The raceline target falls in the braking zone before a corner and is
+lower for a hairpin than for a medium corner: the anticipation the 6 road states lack. Without it, the LSTM met a
+hairpin at the end of `mini_monaco`'s start straight as "medium_corner" until ~0.4 s before the wall at 35 m/s.
+Runs trained before this head keep loading (2 outputs).
+
+*Mask bank* (`drivenet.mask_bank`): the augmentation costs ~15 ms of CPU per frame, and the frozen SegNet + DriveNet
+~0.2 ms of GPU, so the live pipeline left the GPU idle (~430 s / epoch).
+- **How it works:** SegNet's masks are computed once, for the clean frames and for 4 augmented draws of each train frame
+  (~25 min, ~15 GB in `cache_drive/<cache>/maskbank_<key>/`). Training only reads them; the flip is applied at training
+  time, with the steering negated.
+- **Rebuild:** a new SegNet run or new augmentation settings build a new bank, and the old one is removed.
+- **LSTM:** its features come from the same bank.
+- **Back to the live pipeline:** `mask_bank: {variants: 0}`.
+- **DriveNet size:** `--small` (~160 k params) and `--width-mult 0.5` (~80 k); the default is ~0.96 M, almost all in the
+  first FC layer.
+
+**Step 7, speed LSTM** (`speed_lstm.py`, `train_lstm.py`, `lstm_replay.py`). Per frame: DriveNet's 6 state
+probabilities + its target speed (`vt`) + the speed (+ `|steering|` with `steer`) -> Linear -> LSTM (64) -> throttle,
+brake (sigmoid) and the teacher's target speed (auxiliary, shown only). ~25 k params. Labels: the teacher's clean
+throttle / brake. Inputs are the frozen SegNet + DriveNet outputs, computed once per DriveNet run
+(`<run>/lstm_features_*.npz`, clean + augmented frames); same cache and val circuits as the DriveNet run. Trained on
+5 s windows (burn-in 1 s); live inference re-runs the last 5 s from a zero state every frame, exactly as trained
+(~0.5 ms). Teacher braking frames are weighted x2 (`brake_weight`; x5 made it brake ~1.7x as often as the teacher in
+corners). Settings: `lstm:` in `src/donkey_seg_drive/config.py`.
+
+* **Closed-loop training (DAgger, `lstm.dagger`).** Trained on the teacher's trajectory only, the LSTM never sees its
+  own mistakes; driving, its own speed feeds back (too slow in a corner -> a state it never saw -> slower still: tight
+  corners at 0.67 of the teacher's speed). After the teacher epochs, 4 rounds: the LSTM drives a replay of the train
+  sequences, the teacher's speed controller labels every step at the model's own speed, the rollouts join the training
+  set. Training time only; the LSTM drives alone.
+* **Replay** (`lstm_replay.py`, no sim): position along a recorded sequence, the road seen there = the teacher frame
+  at the same distance, longitudinal car model fitted on the teacher data (the teacher's own controller replayed
+  through it: lap time within 0.1 %). Evaluation reports it as `closed_loop`: lap time / teacher's, speed per road
+  state / teacher's, overspeed at corner entries. best.pt = the round with the lowest closed-loop speed error.
+* **Evaluation** (`eval.json`): throttle / brake / target-speed MAE, braking per road state (teacher vs model), brake
+  onset timing (on time / late / missed), per surface, the closed-loop replay; `curves.png`, `traces.png`.
+* Ablations: `--inputs state speed` (no target speed), `--inputs speed` (no road state), `--inputs state_gt speed`
+  (the teacher's true state), `--speed-input head` (speed at the output head only), `--brake-weight`,
+  `--dagger-rounds 0`.
+
+**Live** (`live_drivenet.py`): `--lstm [RUN]` drives with DriveNet's steering and the LSTM's throttle / brake.
+*Launch* (deterministic, `live.launch_s`): after a standstill (start, reset) full throttle for 1 s or until 5 m/s,
+then the LSTM; `--launch-s 0` turns it off. Every drive-mode run writes a frame log (speed, steering, road-state
+probabilities, target speed, LSTM and sent commands, position) to `out/live_traces/<time>_<scene>_drive.csv`, written
+as it goes, so it survives a crash.
+
+**Known limitation, `circuit_launch`.** The sim labels the whole hall floor as road there; the track is only the
+yellow centre line and low barriers, which the mask does not contain. DriveNet sees an almost uniform road mask and
+cannot tell where the track turns: after the roundabout it steers ~0 and hits the barrier (SegNet is right: IoU 0.99
+against the sim mask on recorded frames). Fixing it needs the track itself in DriveNet's input (e.g. a centre-line /
+lane-marking channel), not more training.
 
 ## Label caveats (SEGMENTATION.md)
 

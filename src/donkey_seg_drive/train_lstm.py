@@ -30,12 +30,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
 from .config import load_config
 from .drive_data import DriveCache
-from .speed_lstm import (VT_NORM, LstmWindows, build_lstm, collate, drivenet_features, feature_matrix, sequences,
-                         sliding_predict)
+from .lstm_replay import closed_loop, fit_plant, load_calib, report_closed_loop, rollout
+from .speed_lstm import (VT_NORM, LstmWindows, SeqWindows, build_lstm, collate, drivenet_features, feature_matrix,
+                         sequences, sliding_predict)
 from .states import STATE_COLOURS, STATES
 from .train_drivenet import lr_at
 
@@ -55,8 +56,9 @@ def load_data(lc: dict, drivenet_run: Path, device, need_aug: bool, log=print):
     cache = DriveCache(ck["cache"])
     val = ck["val_circuits"]
     lab = cache.lab
-    mk = lambda d: feature_matrix(lc["inputs"], d["probs"], lab["state"], lab["speed"], d["steer"], lc["speed_scale"])
-    uses_net = any(k in lc["inputs"] for k in ("state", "steer"))
+    mk = lambda d: feature_matrix(lc["inputs"], d["probs"], lab["state"], lab["speed"], d["steer"], lc["speed_scale"],
+                                  d.get("vt"))
+    uses_net = any(k in lc["inputs"] for k in ("state", "steer", "vt"))
     if uses_net:
         clean = drivenet_features(drivenet_run, device, False, log=log)
         feats = [mk(clean)]
@@ -86,6 +88,29 @@ def predict_val(model, feats: np.ndarray, lab: dict, idx: np.ndarray, window: in
     return np.concatenate(ii), np.concatenate(pp)
 
 
+def brake_onsets(i: np.ndarray, p: np.ndarray, lab: dict, max_lag: int = 20) -> dict:
+    """Timing of the model's braking at every teacher brake onset (teacher brake rises above BRAKE_ON, with 1 s of
+    history before): lag = first model braking frame within +-max_lag frames minus the onset (frames, 20 Hz).
+    The anticipation that matters when the LSTM drives: nobody else brakes first then."""
+    pos = {int(f): k for k, f in enumerate(i)}
+    lags = []
+    for s in sequences(lab, i):
+        tb = lab["brake"][s] > BRAKE_ON
+        pb = p[[pos[int(f)] for f in s], 1] > BRAKE_ON
+        for o in np.flatnonzero(tb[1:] & ~tb[:-1]) + 1:
+            if o < max_lag or o + max_lag >= len(s):
+                continue
+            w = np.flatnonzero(pb[o - max_lag:o + max_lag + 1]) - max_lag
+            lags.append(int(w[np.argmin(np.abs(w))]) if len(w) else None)
+    hit = np.array([x for x in lags if x is not None])
+    if not lags:
+        return {"onsets": 0}
+    return {"onsets": len(lags), "missed": round(1 - len(hit) / len(lags), 3),
+            "median_lag_ms": float(np.median(hit) * 50) if len(hit) else None,
+            "on_time": round(float((hit <= 0).sum() / len(lags)), 3),
+            "late_100ms": round(float((hit >= 2).sum() / len(lags)), 3)}
+
+
 def metrics(i: np.ndarray, p: np.ndarray, lab: dict, lc: dict, surfaces: list[str]) -> dict:
     y = np.stack([lab["throttle"][i], lab["brake"][i], lab["v_target"][i]], 1)
     err = np.abs(p - y)
@@ -100,12 +125,15 @@ def metrics(i: np.ndarray, p: np.ndarray, lab: dict, lc: dict, surfaces: list[st
                      "recall": round(rec, 4), "precision": round(prec, 4),
                      "f1": round(2 * rec * prec / max(rec + prec, 1e-9), 4),
                      "mae_on_teacher_brake": round(float(err[tb, 1].mean()), 4) if tb.any() else None},
+           "onsets": brake_onsets(i, p, lab),
            "per_state": {STATES[k]: {"n": int((st == k).sum()),
                                      "throttle_mae": round(float(err[st == k, 0].mean()), 4),
                                      "throttle_teacher": round(float(y[st == k, 0].mean()), 3),
                                      "throttle_model": round(float(p[st == k, 0].mean()), 3),
                                      "brake_teacher": round(float(y[st == k, 1].mean()), 3),
                                      "brake_model": round(float(p[st == k, 1].mean()), 3),
+                                     "braking_teacher": round(float(tb[st == k].mean()), 3),
+                                     "braking_model": round(float(pb[st == k].mean()), 3),
                                      "vtarget_teacher": round(float(y[st == k, 2].mean()), 2),
                                      "vtarget_model": round(float(p[st == k, 2].mean()), 2)}
                          for k in range(len(STATES)) if (st == k).any()},
@@ -187,11 +215,18 @@ def report(ev: dict, log=print) -> None:
     log(f"val ({ev['frames']} frames, epoch {ev.get('epoch')}): throttle MAE {ev['throttle_mae']:.4f}  brake MAE "
         f"{ev['brake_mae']:.4f}  v_target MAE {ev['vtarget_mae']:.2f} m/s | brake: teacher {100 * b['teacher_share']:.1f} "
         f"% of frames, model {100 * b['model_share']:.1f} %, recall {b['recall']:.2f}, precision {b['precision']:.2f}")
-    log(f"  {'state':>14} {'n':>6}  thr MAE  thr teacher/model  brk teacher/model  v_target teacher/model")
+    o = ev.get("onsets", {})
+    if o.get("onsets"):
+        log(f"  brake onsets ({o['onsets']}): model brakes on time (no later than the teacher) {100 * o['on_time']:.0f} %,"
+            f" >= 100 ms late {100 * o['late_100ms']:.0f} %, missed (+-1 s) {100 * o['missed']:.0f} %, median lag "
+            f"{o['median_lag_ms']:+.0f} ms")
+    log(f"  {'state':>14} {'n':>6}  thr MAE  thr teacher/model  brk teacher/model  braking % teacher/model  "
+        f"v_target teacher/model")
     for k, v in ev["per_state"].items():
+        bt, bm = v.get("braking_teacher", float("nan")), v.get("braking_model", float("nan"))
         log(f"  {k:>14} {v['n']:6d}  {v['throttle_mae']:.3f}    {v['throttle_teacher']:.2f} / {v['throttle_model']:.2f}"
-            f"        {v['brake_teacher']:.3f} / {v['brake_model']:.3f}      {v['vtarget_teacher']:5.1f} / "
-            f"{v['vtarget_model']:5.1f}")
+            f"        {v['brake_teacher']:.3f} / {v['brake_model']:.3f}      {100 * bt:5.1f} / {100 * bm:5.1f}"
+            f"            {v['vtarget_teacher']:5.1f} / {v['vtarget_model']:5.1f}")
     for k, v in ev["per_surface"].items():
         log(f"  {k:>14} {v['n']:6d}  throttle MAE {v['throttle_mae']:.4f}  v_target MAE {v['vtarget_mae']:.2f}")
 
@@ -204,16 +239,20 @@ def evaluate_run(run: Path, device, log=print) -> dict:
     model.load_state_dict(ck["model"])
     i, p = predict_val(model, feats[0], cache.lab, va_idx, lc["window"], device)
     ev = metrics(i, p, cache.lab, lc, cache.info["surfaces"])
-    ev.update(epoch=ck["epoch"], inputs=lc["inputs"], drivenet_run=ck["drivenet_run"], val_circuits=val)
+    ev.update(epoch=ck["epoch"], inputs=lc["inputs"], drivenet_run=ck["drivenet_run"], val_circuits=val,
+              dagger_round=ck.get("dagger_round"))
+    ev["closed_loop"] = closed_loop(model, lc, cache.lab, va_idx, feats[0], device, fit_plant(cache.lab))
     (run / "eval.json").write_text(json.dumps(ev, indent=1), encoding="utf-8")
     log_rows = list(csv.DictReader((run / "log.csv").open())) if (run / "log.csv").exists() else []
-    plots(run, [{k: float(v) for k, v in r.items()} for r in log_rows], i, p, cache.lab)
+    plots(run, [{k: float(v) for k, v in r.items() if k != "phase"} for r in log_rows], i, p, cache.lab)
     report(ev, log)
+    report_closed_loop(ev["closed_loop"], log)
     log(f"-> {run / 'eval.json'}, curves.png, traces.png")
     return ev
 
 
-def train(lc: dict, drivenet_run: Path, device, limit_batches: int | None = None) -> Path:
+def train(lc: dict, drivenet_run: Path, device, limit_batches: int | None = None, control: dict | None = None) -> Path:
+    """control: {"control": cfg["control"], "calib_file": ...} (the teacher's speed controller, for DAgger)."""
     torch.manual_seed(lc["seed"])
     np.random.seed(lc["seed"])
     cache, tr_idx, va_idx, feats, aug_valid, val = load_data(lc, drivenet_run, device, lc["aug_features"])
@@ -224,6 +263,11 @@ def train(lc: dict, drivenet_run: Path, device, limit_batches: int | None = None
     model = build_lstm(lc).to(device)
     n_par = sum(p.numel() for p in model.parameters())
     name = f"{time.strftime('%Y%m%d-%H%M%S')}_lstm_{'+'.join(lc['inputs'])}"
+    if lc.get("speed_input", "seq") == "head" and "speed" in lc["inputs"]:
+        name += "_vhead"
+    name += f"_bw{lc['brake_weight']:g}"
+    if int((lc.get("dagger") or {}).get("rounds", 0)) > 0:
+        name += f"_dagger{lc['dagger']['rounds']}"
     run = Path(lc["out_dir"]) / name
     run.mkdir(parents=True)
     (run / "config.json").write_text(json.dumps({"lstm": lc, "drivenet_run": str(drivenet_run), "val_circuits": val,
@@ -235,47 +279,102 @@ def train(lc: dict, drivenet_run: Path, device, limit_batches: int | None = None
           f"({len(val)} circuits)" + ("; augmented features in " + f"{100 * lc['aug_p']:.0f} % of windows"
                                       if len(feats) > 1 else ""))
     opt = torch.optim.AdamW(model.parameters(), lr=lc["lr"], weight_decay=lc["weight_decay"])
-    n_b = min(limit_batches, len(dl)) if limit_batches else len(dl)
     best, log_rows = float("inf"), []
-    for ep in range(1, lc["epochs"] + 1):
-        model.train()
-        t0, tot, k = time.time(), 0.0, 0
-        for b, batch in enumerate(dl):
-            if b >= n_b:
-                break
-            for g in opt.param_groups:
-                g["lr"] = lr_at(ep - 1 + b / n_b, lc)
-            x, y, sc = batch["x"].to(device), batch["y"].to(device), batch["score"].to(device)
-            th, br, vt = model(x)
-            loss = (frame_loss(th, br, vt, y, lc) * sc).sum() / sc.sum().clamp(min=1)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            tot += float(loss.detach())
-            k += 1
-        i, p = predict_val(model, feats[0], lab, va_idx, lc["window"], device)
-        ev = metrics(i, p, lab, lc, cache.info["surfaces"])
-        row = {"epoch": ep, "lr": opt.param_groups[0]["lr"], "train_loss": tot / max(k, 1), "val_loss": ev["loss"],
-               "val_throttle_mae": ev["throttle_mae"], "val_brake_mae": ev["brake_mae"],
-               "val_vtarget_mae": ev["vtarget_mae"], "val_brake_f1": ev["brake"]["f1"],
-               "time_s": round(time.time() - t0, 1)}
-        log_rows.append(row)
-        with open(run / "log.csv", "w", newline="") as f:
-            wr = csv.DictWriter(f, fieldnames=list(row))
-            wr.writeheader()
-            wr.writerows(log_rows)
-        ck = {"model": model.state_dict(), "cfg": lc, "epoch": ep, "drivenet_run": str(drivenet_run),
-              "val_circuits": val, "val": {k_: ev[k_] for k_ in ("loss", "throttle_mae", "brake_mae", "vtarget_mae")}}
-        torch.save(ck, run / "last.pt")
-        tag = ""
-        if ev["loss"] < best:
-            best = ev["loss"]
-            torch.save(ck, run / "best.pt")
-            tag = " *"
-        print(f"epoch {ep:3d}/{lc['epochs']}  train {row['train_loss']:.4f}  val {ev['loss']:.4f}  throttle MAE "
-              f"{ev['throttle_mae']:.4f}  brake MAE {ev['brake_mae']:.4f} (F1 {ev['brake']['f1']:.2f})  v_target MAE "
-              f"{ev['vtarget_mae']:.2f}  ({row['time_s']:.0f} s){tag}", flush=True)
+
+    def run_epochs(dl, sched: dict, phase: str, ep0: int) -> None:
+        """sched: lr / epochs / warmup_epochs of this phase. Teacher phase: best.pt = lowest val loss."""
+        nonlocal best
+        n_b = min(limit_batches, len(dl)) if limit_batches else len(dl)
+        for e in range(1, sched["epochs"] + 1):
+            ep = ep0 + e
+            model.train()
+            t0, tot, k = time.time(), 0.0, 0
+            for b, batch in enumerate(dl):
+                if b >= n_b:
+                    break
+                for g in opt.param_groups:
+                    g["lr"] = lr_at(e - 1 + b / n_b, sched)
+                x, y, sc = batch["x"].to(device), batch["y"].to(device), batch["score"].to(device)
+                th, br, vt = model(x)
+                loss = (frame_loss(th, br, vt, y, lc) * sc).sum() / sc.sum().clamp(min=1)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                tot += float(loss.detach())
+                k += 1
+            i, p = predict_val(model, feats[0], lab, va_idx, lc["window"], device)
+            ev = metrics(i, p, lab, lc, cache.info["surfaces"])
+            row = {"epoch": ep, "phase": phase, "lr": opt.param_groups[0]["lr"], "train_loss": tot / max(k, 1),
+                   "val_loss": ev["loss"], "val_throttle_mae": ev["throttle_mae"], "val_brake_mae": ev["brake_mae"],
+                   "val_vtarget_mae": ev["vtarget_mae"], "val_brake_f1": ev["brake"]["f1"],
+                   "time_s": round(time.time() - t0, 1)}
+            log_rows.append(row)
+            with open(run / "log.csv", "w", newline="") as f:
+                wr = csv.DictWriter(f, fieldnames=list(row))
+                wr.writeheader()
+                wr.writerows(log_rows)
+            ck = checkpoint(ep, ev)
+            torch.save(ck, run / "last.pt")
+            tag = ""
+            if phase == "teacher" and ev["loss"] < best:
+                best = ev["loss"]
+                torch.save(ck, run / "best.pt")
+                tag = " *"
+            print(f"epoch {ep:3d} {phase:>8}  train {row['train_loss']:.4f}  val {ev['loss']:.4f}  throttle MAE "
+                  f"{ev['throttle_mae']:.4f}  brake MAE {ev['brake_mae']:.4f} (F1 {ev['brake']['f1']:.2f})  v_target "
+                  f"MAE {ev['vtarget_mae']:.2f}  ({row['time_s']:.0f} s){tag}", flush=True)
+
+    def checkpoint(ep: int, ev: dict, **extra) -> dict:
+        return {"model": model.state_dict(), "cfg": lc, "epoch": ep, "drivenet_run": str(drivenet_run),
+                "val_circuits": val, "val": {k_: ev[k_] for k_ in ("loss", "throttle_mae", "brake_mae", "vtarget_mae")},
+                **extra}
+
+    run_epochs(dl, lc, "teacher", 0)
+    dg = lc.get("dagger") or {}
+    if int(dg.get("rounds", 0)) <= 0 or limit_batches:
+        return run
+    # DAgger (lstm_replay): the model drives the replay on the TRAIN sequences, the teacher's controller labels
+    # what it should have done at the model's own speed; the rollouts join the training set, round after round.
+    # best.pt = the round with the lowest closed-loop speed error on the val sequences (round 0 = teacher phase).
+    coef = fit_plant(lab)
+    calib = load_calib(control["calib_file"])
+    ck = torch.load(run / "best.pt", map_location=device)
+    model.load_state_dict(ck["model"])
+    cl = closed_loop(model, lc, lab, va_idx, feats[0], device, coef)
+    print(f"DAgger round 0 (teacher data only, epoch {ck['epoch']}):")
+    report_closed_loop(cl)
+    ck["closed_loop"], ck["dagger_round"] = cl, 0
+    torch.save(ck, run / "best.pt")
+    best_cl, ep0, rounds_log = cl["speed_err"], lc["epochs"], [{"round": 0, **cl}]
+    rng = np.random.default_rng(lc["seed"])
+    tr_seqs = [s_ for s_ in sequences(lab, tr_idx) if len(s_) >= lc["burn_in"] + 10]
+    agg: list = []
+    sched = {"lr": lc["lr"] * float(dg["lr_factor"]), "epochs": int(dg["epochs"]), "warmup_epochs": 0}
+    for r in range(1, int(dg["rounds"]) + 1):
+        fl = [feats[1] if len(feats) > 1 and rng.random() < lc["aug_p"] and aug_valid[s_].all() else feats[0]
+              for s_ in tr_seqs]
+        t0 = time.time()
+        ro = rollout(model, lc, lab, tr_seqs, fl, device, coef, control["control"], calib)
+        agg += [(o["x"], o["y"]) for o in ro]
+        ds_r = SeqWindows(agg, lc["window"], lc["burn_in"], lc["stride"])
+        dl_r = DataLoader(ConcatDataset([ds, ds_r]), batch_size=lc["batch_size"], shuffle=True, drop_last=True,
+                          num_workers=lc["num_workers"], collate_fn=collate)
+        n_steps = sum(len(o["frames"]) for o in ro)
+        print(f"DAgger round {r}: {len(ro)} rollouts, {n_steps} steps (x{n_steps / sum(map(len, tr_seqs)):.2f} of "
+              f"the teacher's), {len(ds_r)} rollout windows in total ({time.time() - t0:.0f} s)", flush=True)
+        run_epochs(dl_r, sched, f"dagger{r}", ep0)
+        ep0 += sched["epochs"]
+        cl = closed_loop(model, lc, lab, va_idx, feats[0], device, coef)
+        report_closed_loop(cl)
+        rounds_log.append({"round": r, **cl})
+        if cl["speed_err"] < best_cl:
+            best_cl = cl["speed_err"]
+            i, p = predict_val(model, feats[0], lab, va_idx, lc["window"], device)
+            torch.save(checkpoint(ep0, metrics(i, p, lab, lc, cache.info["surfaces"]), closed_loop=cl,
+                                  dagger_round=r), run / "best.pt")
+            print(f"  -> best.pt (round {r})")
+    (run / "dagger.json").write_text(json.dumps(rounds_log, indent=1), encoding="utf-8")
     return run
 
 
@@ -283,10 +382,13 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="drive.yaml")
     ap.add_argument("--drivenet", help="runs_drive/<run> (default lstm.drivenet_run, else the latest)")
-    ap.add_argument("--inputs", nargs="+", choices=["state", "state_gt", "speed", "steer"])
+    ap.add_argument("--inputs", nargs="+", choices=["state", "state_gt", "speed", "steer", "vt"])
     ap.add_argument("--epochs", type=int)
     ap.add_argument("--batch-size", type=int)
     ap.add_argument("--window", type=int)
+    ap.add_argument("--speed-input", choices=["head", "seq"], help="speed at the output head or in the sequence")
+    ap.add_argument("--brake-weight", type=float, help="loss weight of the teacher's braking frames")
+    ap.add_argument("--dagger-rounds", type=int, help="closed-loop DAgger rounds after the teacher phase (0 = off)")
     ap.add_argument("--no-aug-features", action="store_true")
     ap.add_argument("--features-only", action="store_true", help="only compute / refresh the DriveNet features")
     ap.add_argument("--limit-batches", type=int, help="smoke test: this many batches per epoch")
@@ -294,7 +396,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     lc = cfg["lstm"]
-    for k in ("inputs", "epochs", "batch_size", "window"):
+    for k in ("inputs", "epochs", "batch_size", "window", "speed_input", "brake_weight"):
         if getattr(args, k) is not None:
             lc[k] = getattr(args, k)
     if args.no_aug_features:
@@ -309,7 +411,10 @@ def main(argv=None) -> None:
         if lc["aug_features"]:
             drivenet_features(drivenet_run, device, True)
         return
-    run = train(lc, drivenet_run, device, args.limit_batches)
+    if args.dagger_rounds is not None:
+        lc["dagger"]["rounds"] = args.dagger_rounds
+    run = train(lc, drivenet_run, device, args.limit_batches,
+                {"control": cfg["control"], "calib_file": cfg["calib_file"]})
     evaluate_run(run, device)
 
 

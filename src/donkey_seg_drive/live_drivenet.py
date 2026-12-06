@@ -15,6 +15,11 @@ Modes
           frames; the window and the summary compare model vs teacher (steering error, road-state accuracy, and
           with --lstm throttle / brake / target-speed error).
 
+Launch (drive mode with --lstm; `live:` in config.py, --launch-s): from a standstill (start line, after a reset) the
+throttle is held at launch_throttle for launch_s seconds or until launch_speed, then the LSTM takes over. A
+deterministic safety net decided by the user (the LSTM itself launches: throttle ~0.8-1.0 at 0 m/s in its training
+data); --launch-s 0 turns it off.
+
 --lstm [RUN]: the speed LSTM (runs_lstm/<run>, default the latest). Its DriveNet is the one it was trained on
 (--run is only needed to override that, with a warning: the LSTM learned that DriveNet's probabilities).
 
@@ -96,7 +101,8 @@ class ModelDriver:
         while len(self.hist) < self.k:
             self.hist.appendleft(self.hist[0])
         m = torch.stack(list(self.hist), 0)[None]
-        s, lg = self.net(m, torch.tensor([speed], device=self.device, dtype=torch.float32))
+        s, lg, *vt = self.net(m, torch.tensor([speed], device=self.device, dtype=torch.float32))
+        self.vt = float(vt[0][0]) if vt else None   # DriveNet's target speed (vt_head), m/s
         p = torch.softmax(lg[0].float(), 0).cpu().numpy()
         steer = float(s[0])
         mask = prob.float().cpu().numpy()
@@ -193,6 +199,15 @@ def run(args, cfg: dict) -> dict:
         print(f"{circuit}: mode {args.mode}" + (f", {speed_src}" if args.mode == "drive" else ""))
         discard_until = time.time() + float(sim_cfg["sim"]["discard_s"])
         need_ref, paused, show_mask, slow_since, stop, v_set = True, False, True, None, None, args.speed
+        lc = cfg["live"]
+        launch_s = lc["launch_s"] if args.launch_s is None else args.launch_s
+        launch_until, n_launch = 0.0, 0
+        trace_p = Path(cfg["live"]["trace_dir"]) / f"{time.strftime('%Y%m%d-%H%M%S')}_{circuit}_{args.mode}.csv"
+        trace_p.parent.mkdir(parents=True, exist_ok=True)
+        trace_f = open(trace_p, "w", encoding="utf-8", newline="")
+        trace_f.write("t,speed,steer,state," + ",".join(f"p_{s}" for s in STATES) +
+                      ",net_vt,lstm_thr,lstm_brk,lstm_vt,thr,brk,launch,reset,pos_x,pos_z" + "\n")
+        print(f"frame log -> {trace_p}")
         t_wall0 = time.time()
         while stop is None:
             if view:
@@ -223,6 +238,8 @@ def run(args, cfg: dict) -> dict:
                     lstm.reset()
                 if teacher:
                     teacher.on_reset(msg)
+                if lstm and launch_s > 0:        # standing start: deterministic launch (see the module doc)
+                    launch_until = time.time() + launch_s
                 need_ref = False
             v = float(msg["speed"])
             rgb = np.asarray(Image.open(io.BytesIO(base64.b64decode(raw["image"]))).convert("RGB"))
@@ -230,7 +247,7 @@ def run(args, cfg: dict) -> dict:
             steer_m, probs, mask = model(rgb, v, gt)
             thr_l = brk_l = vt_l = None
             if lstm:
-                thr_l, brk_l, vt_l = lstm(probs, v, steer_m)
+                thr_l, brk_l, vt_l = lstm(probs, v, steer_m, model.vt)
             steer_t, state_t = None, None
             if teacher:
                 out = teacher.step(msg)
@@ -245,11 +262,26 @@ def run(args, cfg: dict) -> dict:
                     stats["brk_err"] += abs(brk_l - out["label"]["brake"])
                     stats["vt_err"] += abs(vt_l - out["label"]["v_target"])
             elif lstm:
-                thr, brk = thr_l, brk_l
+                launching = time.time() < launch_until and v < lc["launch_speed"]
+                if launching:
+                    thr, brk = float(lc["launch_throttle"]), 0.0
+                    n_launch += 1
+                else:
+                    launch_until = 0.0                    # over once the speed is reached
+                    thr, brk = thr_l, brk_l
                 link.control(float(np.clip(steer_m, -1, 1)), thr, brk)
             else:
                 thr, brk = ctrl.speed(v_set, v, 0.05)
                 link.control(float(np.clip(steer_m, -1, 1)), thr, brk)
+            if args.mode == "drive":
+                launching_now = bool(lstm) and time.time() < launch_until
+                trace_f.write(f"{time.time() - t_wall0:.3f},{v:.2f},{steer_m:.4f},{STATES[int(np.argmax(probs))]},"
+                              + ",".join(f"{q:.3f}" for q in probs)
+                              + (f",{model.vt:.2f}" if model.vt is not None else ",")
+                              + (f",{thr_l:.3f},{brk_l:.3f},{vt_l:.2f}" if lstm else ",,,")
+                              + f",{thr:.3f},{brk:.3f},{int(launching_now)},{score.resets_total},"
+                              f"{msg.get('pos_x', 0):.2f},{msg.get('pos_z', 0):.2f}" + "\n")
+                trace_f.flush()
             lap = score.update(msg)
             if lap:
                 print(f"  lap {lap['lap']}: {lap['time_s']:.2f} s{' (standing start)' if lap['standing_start'] else ''}"
@@ -278,6 +310,8 @@ def run(args, cfg: dict) -> dict:
                           (230, 230, 230))]
                 if lstm:
                     lines += [(f"lstm     thr {thr_l:.2f}  brk {brk_l:.2f}  v_tgt {vt_l:4.1f}", (120, 200, 255))]
+                    if not teacher and time.time() < launch_until:
+                        lines += [(f"LAUNCH   throttle {lc['launch_throttle']:.1f} (deterministic)", (255, 170, 60))]
                     if teacher:
                         lb = out["label"]
                         lines += [(f"teacher  thr {lb['throttle']:.2f}  brk {lb['brake']:.2f}  v_tgt {lb['v_target']:4.1f}",
@@ -311,6 +345,8 @@ def run(args, cfg: dict) -> dict:
     res = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "driver": "drivenet", "mode": args.mode, "circuit": circuit,
            "mask": args.mask,
            "run": str(run_dir), "lstm": lstm.info["run"] if lstm else None,
+           "launch": {"s": launch_s, "throttle": cfg["live"]["launch_throttle"], "speed": cfg["live"]["launch_speed"],
+                      "frames": n_launch} if lstm and args.mode == "drive" else None,
            "speed_set": args.speed if args.mode == "drive" and not lstm else None, "laps": score.laps,
            "resets": score.resets_total, "stopped": stop}
     if teacher and stats["frames"]:
@@ -346,6 +382,8 @@ def main(argv=None) -> None:
                     help="sim = feed the sim's ground-truth mask instead of SegNet's (diagnosis)")
     ap.add_argument("--lstm", nargs="?", const="latest", help="speed LSTM run (no value: the latest) drives "
                     "throttle / brake (drive mode) or is compared with the teacher (shadow mode)")
+    ap.add_argument("--launch-s", type=float, help="drive mode with --lstm: seconds of launch throttle after a "
+                    "standstill (default live.launch_s; 0 = off)")
     ap.add_argument("--speed", type=float, default=12.0, help="drive mode without --lstm: constant target speed, m/s")
     ap.add_argument("--laps", type=int, default=0)
     ap.add_argument("--max-time", type=float, default=0)

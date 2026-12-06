@@ -3,6 +3,11 @@
     per frame t:  x_t = [P(state | mask_t) (6), speed_t / speed_scale, (|DriveNet steering_t|)]
     x_{t-T+1..t} --Linear+ReLU--> LSTM --Linear--> throttle (sigmoid), brake (sigmoid), v_target (aux, m/s)
 
+speed_input "head" (lstm.speed_input): the speed is NOT part of the sequence: the LSTM sees the state history only
+and the current speed joins at the output head (MLP over [LSTM output, speed]). With the speed history the model
+can read the teacher's own throttle / brake back from the acceleration and copy them (it then brakes when the speed
+already drops: late, and nobody brakes first when the LSTM drives); at the head it has to anticipate from the state.
+
 Labels are the teacher's CLEAN throttle / brake (its speed controller), not the executed (perturbed) command; the
 throttle bursts in the recordings are what show the model speeds that are off the teacher's plan. v_target (the
 teacher's raceline target speed) is an auxiliary output: trained and shown, never used to drive.
@@ -32,7 +37,7 @@ from torch.utils.data import Dataset
 
 from .states import STATES
 
-INPUTS = ("state", "state_gt", "speed", "steer")   # state = DriveNet probabilities; state_gt = teacher one-hot (oracle)
+INPUTS = ("state", "state_gt", "speed", "steer", "vt")   # vt = DriveNet's target speed (vt_head)   # state = DriveNet probabilities; state_gt = teacher one-hot (oracle)
 VT_NORM = 10.0                                      # m/s: v_target error scale in the auxiliary loss
 
 
@@ -42,31 +47,58 @@ def n_features(inputs: list[str]) -> int:
 
 class SpeedLSTM(nn.Module):
     def __init__(self, n_in: int, embed: int = 32, hidden: int = 64, layers: int = 1, dropout: float = 0.1,
-                 speed_scale: float = 40.0):
+                 speed_scale: float = 40.0, head_cols: list[int] | None = None, head_hidden: int = 32):
+        """head_cols: feature columns given to the output head instead of the LSTM (speed_input "head")."""
         super().__init__()
         self.v_scale = speed_scale
-        self.inp = nn.Sequential(nn.Linear(n_in, embed), nn.ReLU(inplace=True))
+        self.head_cols = list(head_cols or [])
+        self.seq_cols = [c for c in range(n_in) if c not in self.head_cols]
+        self.inp = nn.Sequential(nn.Linear(len(self.seq_cols), embed), nn.ReLU(inplace=True))
         self.lstm = nn.LSTM(embed, hidden, layers, batch_first=True, dropout=dropout if layers > 1 else 0.0)
         self.drop = nn.Dropout(dropout)
-        self.out = nn.Linear(hidden, 3)
+        if self.head_cols:
+            self.head = nn.Sequential(nn.Linear(hidden + len(self.head_cols), head_hidden), nn.ReLU(inplace=True))
+            self.out = nn.Linear(head_hidden, 3)
+        else:
+            self.out = nn.Linear(hidden, 3)
         with torch.no_grad():                        # start near the label means: throttle ~0.7, brake rare, v ~ half
             self.out.bias.copy_(torch.tensor([1.0, -4.0, 0.5]))
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """x B x T x F -> (throttle B x T in [0,1], brake B x T in [0,1], v_target B x T m/s)."""
-        h, _ = self.lstm(self.inp(x))
-        o = self.out(self.drop(h))
+        xs = x[..., self.seq_cols] if self.head_cols else x
+        h, _ = self.lstm(self.inp(xs))
+        h = self.drop(h)
+        if self.head_cols:
+            h = self.head(torch.cat([h, x[..., self.head_cols]], -1))
+        o = self.out(h)
         return torch.sigmoid(o[..., 0]), torch.sigmoid(o[..., 1]), self.v_scale * o[..., 2]
+
+
+def speed_columns(inputs: list[str]) -> list[int]:
+    """Feature columns that hold the speed."""
+    cols, c = [], 0
+    for k in inputs:
+        w = n_features([k])
+        if k == "speed":
+            cols += list(range(c, c + w))
+        c += w
+    return cols
+
+
+def head_columns(cfg: dict) -> list[int]:
+    """Feature columns of the output head: the speed when speed_input is "head" (old runs: "seq")."""
+    return speed_columns(cfg["inputs"]) if cfg.get("speed_input", "seq") == "head" else []
 
 
 def build_lstm(cfg: dict) -> SpeedLSTM:
     return SpeedLSTM(n_features(cfg["inputs"]), cfg["embed"], cfg["hidden"], cfg["layers"], cfg["dropout"],
-                     cfg["speed_scale"])
+                     cfg["speed_scale"], head_columns(cfg), cfg.get("head_hidden", 32))
 
 
 # ---------------------------------------------------------------------------- features
 def feature_matrix(inputs: list[str], probs: np.ndarray, state_gt: np.ndarray, speed: np.ndarray,
-                   steer: np.ndarray, speed_scale: float) -> np.ndarray:
+                   steer: np.ndarray, speed_scale: float, vt: np.ndarray | None = None) -> np.ndarray:
     """Per-frame input vectors N x F (float32) in the order of `inputs`."""
     cols = []
     for k in inputs:
@@ -78,6 +110,10 @@ def feature_matrix(inputs: list[str], probs: np.ndarray, state_gt: np.ndarray, s
             cols.append((speed / speed_scale)[:, None])
         elif k == "steer":
             cols.append(np.abs(steer)[:, None])     # direction-free: the speed does not depend on the turn side
+        elif k == "vt":
+            if vt is None:
+                raise ValueError("LSTM input 'vt' needs a DriveNet trained with model.vt_head (target speed)")
+            cols.append((np.asarray(vt, np.float32) / speed_scale)[:, None])
         else:
             raise ValueError(f"unknown LSTM input '{k}' (known: {', '.join(INPUTS)})")
     return np.concatenate(cols, 1).astype(np.float32)
@@ -97,19 +133,28 @@ def drivenet_features(drivenet_run: Path, device, augmented: bool, force: bool =
     cache = DriveCache(ck["cache"])
     tag = "aug" if augmented else "clean"
     out_p = drivenet_run / f"lstm_features_{tag}.npz"
-    key = f"{cache.info['fingerprint']}:epoch{ck['epoch']}:{tag}"
+    key = f"{cache.info['fingerprint']}:epoch{ck['epoch']}:{tag}:v2"
     if out_p.exists() and not force:
         with np.load(out_p) as z:
             if str(z["key"]) == key:
-                return {k: z[k] for k in ("probs", "steer", "valid")}
+                return {k: (z[k] if k != "vt" or bool(z["has_vt"]) else None) for k in ("probs", "steer", "valid", "vt")}
     idx = cache.indices(exclude=ck["val_circuits"]) if augmented else np.arange(len(cache))
     log(f"DriveNet features ({tag}) over {len(idx)} frames of {cache.root.name} -> {out_p.name}")
     net = build_drivenet(dc, len(STATES), tuple(cache.info["size"])).to(device)
     net.load_state_dict(ck["model"])
-    seg = FrozenSeg(dc["segnet_run"], dc["segnet_checkpoint"], device) if dc["input"] == "pred" else None
-    aug = make_augment(dc["augment"], dc["textures"]) if augmented else None
-    dl = DataLoader(DriveFrames(cache, idx, aug, dc["stack"]), batch_size=dc["batch_size"], shuffle=False,
-                    num_workers=dc["num_workers"], persistent_workers=False)
+    from .drive_data import MaskFrames, build_mask_bank
+    from .train_drivenet import uses_bank
+    if uses_bank(dc):                            # the DriveNet run's mask bank: clean masks / its 1st augmented draw
+        bank = build_mask_bank(cache, dc, cache.indices(exclude=ck["val_circuits"]), device, log=log)
+        seg, ds = None, MaskFrames(cache, idx, bank, augmented, dc["stack"], 0.0, 0 if augmented else None)
+    else:
+        seg = FrozenSeg(dc["segnet_run"], dc["segnet_checkpoint"], device) if dc["input"] == "pred" else None
+        aug = make_augment(dc["augment"], dc["textures"]) if augmented else None
+        ds = DriveFrames(cache, idx, aug, dc["stack"])
+    from .drive_data import limit_worker_threads, loader_workers
+    limit_worker_threads()
+    dl = DataLoader(ds, batch_size=dc["batch_size"], shuffle=False,
+                    num_workers=loader_workers(dc, isinstance(ds, MaskFrames))[0], persistent_workers=False)
     pred = predict(net, seg, dl, device)
     n = len(cache)
     probs = np.zeros((n, len(STATES)), np.float32)
@@ -119,8 +164,13 @@ def drivenet_features(drivenet_run: Path, device, augmented: bool, force: bool =
     probs[i] = torch.softmax(torch.from_numpy(pred["logits"]), 1).numpy()
     steer[i] = pred["steer"]
     valid[i] = True
-    np.savez(out_p, probs=probs, steer=steer, valid=valid, key=np.array(key))
-    return {"probs": probs, "steer": steer, "valid": valid}
+    vt = None
+    if "vt" in pred:
+        vt = np.zeros(n, np.float32)
+        vt[i] = pred["vt"]
+    np.savez(out_p, probs=probs, steer=steer, valid=valid, vt=vt if vt is not None else np.zeros(1, np.float32),
+             has_vt=np.array(vt is not None), key=np.array(key))
+    return {"probs": probs, "steer": steer, "valid": valid, "vt": vt}
 
 
 # ---------------------------------------------------------------------------- windows
@@ -169,6 +219,34 @@ class LstmWindows(Dataset):
                 "score": torch.from_numpy(score), "index": torch.from_numpy(w)}
 
 
+class SeqWindows(Dataset):
+    """Windows over free-standing sequences (closed-loop DAgger rollouts): seqs = [(x L x F, y L x 3)], same
+    windowing as LstmWindows."""
+
+    def __init__(self, seqs: list[tuple[np.ndarray, np.ndarray]], window: int, burn_in: int, stride: int):
+        self.seqs, self.burn_in, self.items = seqs, burn_in, []
+        for q, (x, _) in enumerate(seqs):
+            n = len(x)
+            starts = list(range(0, max(n - window, 0) + 1, stride))
+            if n > window and starts[-1] != n - window:
+                starts.append(n - window)
+            for s in starts:
+                if min(window, n - s) > burn_in or s == 0:
+                    self.items.append((q, s, min(s + window, n)))
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, k: int) -> dict:
+        q, s, e = self.items[k]
+        x, y = self.seqs[q]
+        score = np.ones(e - s, bool)
+        if s > 0:
+            score[:self.burn_in] = False
+        return {"x": torch.from_numpy(x[s:e]), "y": torch.from_numpy(y[s:e]), "score": torch.from_numpy(score),
+                "index": torch.full((e - s,), -1, dtype=torch.long)}
+
+
 def collate(batch: list[dict]) -> dict:
     """Right-pad to the longest window; padded steps have score False (an LSTM step only sees the past, so the
     padding never changes a real output)."""
@@ -215,7 +293,8 @@ class LstmDriver:
             raise SystemExit(f"{run} was trained on the teacher's TRUE state (oracle ablation): not drivable")
         self.model = build_lstm(self.cfg).to(device).eval()
         self.model.load_state_dict(ck["model"])
-        self.drivenet_run = Path(ck["drivenet_run"])
+        from .drivenet import locate_run
+        self.drivenet_run = locate_run(ck["drivenet_run"], "runs_drive")
         self.window = int(self.cfg["window"])
         self.hist: deque = deque(maxlen=self.window)
         self.info = {"run": str(run), "epoch": ck["epoch"], "inputs": self.cfg["inputs"], "val": ck.get("val")}
@@ -225,11 +304,12 @@ class LstmDriver:
         self.hist.clear()
 
     @torch.inference_mode()
-    def __call__(self, probs: np.ndarray, speed: float, steer: float) -> tuple[float, float, float]:
+    def __call__(self, probs: np.ndarray, speed: float, steer: float, vt: float | None = None) -> tuple[float, float, float]:
         import time
         t0 = time.perf_counter()
         f = feature_matrix(self.cfg["inputs"], np.asarray(probs, np.float32)[None], np.zeros(1, np.int64),
-                           np.array([speed], np.float32), np.array([steer], np.float32), self.cfg["speed_scale"])[0]
+                           np.array([speed], np.float32), np.array([steer], np.float32), self.cfg["speed_scale"],
+                           None if vt is None else np.array([vt], np.float32))[0]
         self.hist.append(f)
         x = torch.from_numpy(np.stack(self.hist)).to(self.device)[None]
         th, br, vt = self.model(x)

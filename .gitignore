@@ -31,3 +31,4 @@ runs_lstm/
 drive_results.jsonl
 tune_results.jsonl
 tune_logs/
+docs/
